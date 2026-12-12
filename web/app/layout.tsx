@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./styles.css";
 
 export const metadata: Metadata = {
-  title: "AlterFrame — AI Video Creation Studio",
+  title: "Riborn — AI Video Creation Studio",
   description: "New identity. Same performance.",
 };
 

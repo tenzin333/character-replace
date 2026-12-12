@@ -6,7 +6,7 @@ import { StudioReturn } from "./studio-return";
 import "./landing.css";
 
 export const metadata: Metadata = {
-  title: "AlterFrame | AI Character Replacement for Video",
+  title: "Riborn | AI Character Replacement for Video",
   description: "Recast a person in your footage with a reference character. Start with a video, an image, and the performance you want to keep.",
 };
 
@@ -17,8 +17,8 @@ const steps = [
 ] as const;
 
 function Wordmark() {
-  return <Link className="landing-wordmark" href="/" aria-label="AlterFrame home">
-    <span><Icon name="brand" size={22} /></span> alterframe<span className="landing-wordmark-dot">.</span>
+  return <Link className="landing-wordmark" href="/" aria-label="Riborn home">
+    <span><Icon name="brand" size={22} /></span> Riborn<span className="landing-wordmark-dot">.</span>
   </Link>;
 }
 
