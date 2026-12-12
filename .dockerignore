@@ -1,0 +1,6 @@
+.env*
+**/.env*
+venv
+web
+models
+**/__pycache__

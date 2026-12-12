@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Install and launch OpenJutsu on a Runpod Pod or Serverless worker."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+COMFY = Path(os.environ.get("COMFYUI_DIR", "/workspace/runpod-slim/ComfyUI"))
+APP = Path(os.environ.get("OPENJUTSU_DIR", "/workspace/openjutsu"))
+MODEL_DIR = Path(os.environ.get("COMFY_MODELS_DIR", COMFY / "models"))
+OPENJUTSU_REV = "7fe118bb5a61fcfac0148e1bfea3dd29884dbf26"
+COMFY_PORT, PROXY_PORT, WEB_PORT = 18188, 8189, 8080
+
+NODES = {
+    "ComfyUI-MiniMaxH3-Context-Loop": "https://github.com/ethanfel/ComfyUI-MiniMaxH3-Context-Loop.git",
+    "ComfyUI-Fantastic-MiniMaxH3-PromptBuilder": "https://github.com/Adudeguyman/ComfyUI-Fantastic-MiniMaxH3-PromptBuilder.git",
+    "ComfyUI-VideoHelperSuite": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git",
+    "comfyui-h3-oneclick-swap": "https://github.com/D3voz/comfyui-h3-oneclick-swap.git",
+    "comfyui-websocket-reconnect-fix": "https://github.com/D3voz/comfyui-websocket-reconnect-fix.git",
+    "ComfyUI-KJNodes": "https://github.com/kijai/ComfyUI-KJNodes.git",
+}
+NODE_REVISIONS = {
+    "ComfyUI-MiniMaxH3-Context-Loop": "43afeffcc570beb5f7382593e79e4b211c7e02f6",
+}
+
+MODELS = (
+    ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", "diffusion_models", 20970379616, "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779"),
+    ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_int8_convrot.safetensors", "vae", 2811065184, "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e"),
+    ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors", "vae", 605254808, "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"),
+    ("Comfy-Org/Qwen3-VL", "text_encoders/qwen3vl_8b_int8_convrot.safetensors", "text_encoders", 9350798360, "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f"),
+    ("Comfy-Org/sam3.1", "checkpoints/sam3.1_multiplex_fp16.safetensors", "checkpoints", 1745546848, "9ba99c92703c2e8b4f47de2d34a539bb8e18923049e238b780d70dbe6368eb03"),
+    ("Abiray/MiniMax-H3-GGUF", "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors", "text_encoders", 14952506709, "21fd2e2f06bc4fc422c6aa20893fe189edbbd9ab3068215f96e7a6cf2f6cb5bb"),
+    ("Kijai/MiniMax-H3-experimental", "loras/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors", "loras", 366647000, "ddfdd94f4c9a0f32bf3649bb8e98ca20db572e4db6bcd9cca546a5b33ea32d11"),
+)
+
+REQUIRED_NODES = (
+    "VHS_LoadVideo", "H3AddFitCheck", "SAM3_VideoTrack", "H3TrackCrops", "H3TrackRoles",
+    "H3MontagePeople", "H3MontageTracks", "H3MontagePlan", "H3MontagePass",
+)
+
+# Shows HTTP status, content type and body when an API reply is not JSON.
+READ_JSON = (
+    "\nasync function readJson(r: Response) {\n"
+    "  const t = await r.text();\n"
+    "  try { return JSON.parse(t); } catch {\n"
+    "    throw new Error(`HTTP ${r.status} ${r.url} content-type=${r.headers.get(\"content-type\")} body=${t.slice(0, 500) || \"(empty)\"}`);\n"
+    "  }\n"
+    "}\n"
+)
+
+
+def log(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def run(command, cwd=None, env=None, check=True):
+    log("$ " + (command if isinstance(command, str) else " ".join(command)))
+    return subprocess.run(command, cwd=cwd, env=env, shell=isinstance(command, str),
+                          stdin=subprocess.DEVNULL, check=check)
+
+
+def http_get(url, headers=None, timeout=5):
+    request = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.status, response.read()
+
+
+def wait_for(url, label, headers=None, seconds=240, *, process=None):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"{label} exited before it was ready (exit {process.returncode}).")
+        try:
+            status, _ = http_get(url, headers)
+            if status == 200:
+                log(f"{label} ready")
+                return
+        except Exception:
+            pass
+        time.sleep(3)
+    raise RuntimeError(f"{label} not ready at {url}")
+
+
+def kill_matching(pattern):
+    subprocess.run(["pkill", "-f", pattern], check=False)
+
+
+def install_system_tools():
+    major = 0
+    if shutil.which("node"):
+        major = int(re.sub(r"\D.*", "", subprocess.check_output(["node", "-v"], text=True).strip().lstrip("v")) or 0)
+    if major < 20:
+        run("curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && apt-get install -y nodejs")
+    if not shutil.which("ffmpeg"):
+        run("apt-get update && apt-get install -y ffmpeg")
+
+
+def install_nodes():
+    if not (COMFY / "main.py").is_file():
+        raise RuntimeError(f"ComfyUI was not found at {COMFY}.")
+    for name, url in NODES.items():
+        target = COMFY / "custom_nodes" / name
+        if not target.exists():
+            run(["git", "clone", "--depth", "1", url, str(target)])
+        if revision := NODE_REVISIONS.get(name):
+            run(["git", "fetch", "-q", "--depth", "1", "origin", revision], cwd=target)
+            run(["git", "checkout", "-q", "-f", revision], cwd=target)
+        requirements = target / "requirements.txt"
+        marker = target / ".bootstrap_requirements"
+        if requirements.exists() and not marker.exists():
+            run([sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)])
+            marker.write_text("ok")
+
+
+def build_app():
+    if not (APP / "package.json").exists():
+        run(["git", "clone", "https://github.com/D3voz/openjutsu.git", str(APP)])
+    run(["git", "checkout", "-q", "-f", OPENJUTSU_REV], cwd=APP)
+
+    http_ts = APP / "lib" / "http.ts"
+    source = http_ts.read_text(encoding="utf-8")
+    original = 'const expectedOrigin = new URL(`${scheme}//${request.headers.get("Host") ?? url.host}`).origin;'
+    replacement = (
+        'const host = (process.env.OPENJUTSU_TRUST_FORWARDED_HOST === "1" ? request.headers.get("X-Forwarded-Host") : null)\n'
+        '    ?? request.headers.get("Host") ?? url.host;\n'
+        '  const publicOrigin = process.env.OPENJUTSU_PUBLIC_ORIGIN;\n'
+        '  const expectedOrigin = publicOrigin ? new URL(publicOrigin).origin : new URL(`${scheme}//${host}`).origin;'
+    )
+    if original in source:
+        http_ts.write_text(source.replace(original, replacement), encoding="utf-8")
+    elif "OPENJUTSU_PUBLIC_ORIGIN" not in source:
+        raise RuntimeError("lib/http.ts changed upstream; patch needs updating")
+
+    jobs_route = APP / "app" / "api" / "jobs" / "route.ts"
+    source = jobs_route.read_text(encoding="utf-8")
+    original = 'role: String(form.get("role") ?? "").slice(0, 200)'
+    replacement = 'role: String(form.get("role") ?? "").slice(0, 1000)'
+    if source.count(original) == 1:
+        jobs_route.write_text(source.replace(original, replacement), encoding="utf-8")
+    elif 'role: String(form.get("role") ?? "").slice(0, 400)' in source:
+        jobs_route.write_text(source.replace(
+            'role: String(form.get("role") ?? "").slice(0, 400)', replacement
+        ), encoding="utf-8")
+    elif source.count(replacement) != 1:
+        raise RuntimeError("OpenJutsu Simple role parser changed upstream; patch needs updating")
+
+    ui = APP / "components" / "openjutsu.tsx"
+    text = ui.read_text(encoding="utf-8")
+    if "async function readJson" not in text:
+        text = text.replace("await response.json()", "await readJson(response)")
+        text = text.replace("await checked.json()", "await readJson(checked)")
+        ui.write_text(text + READ_JSON, encoding="utf-8")
+
+    env = dict(os.environ, NEXT_TELEMETRY_DISABLED="1", CI="1")
+    if not (APP / "node_modules").exists():
+        run(["npm", "ci"], cwd=APP, env=env)
+    run(["npm", "run", "build"], cwd=APP, env=env)
+
+    if not (APP / ".venv-proxy" / "bin" / "comfy-api-proxy").exists():
+        run([sys.executable, "-m", "venv", ".venv-proxy"], cwd=APP)
+        proxy_env = dict(os.environ)
+        proxy_env.pop("PIP_CONSTRAINT", None)
+        run([".venv-proxy/bin/pip", "install", "-q", "comfy-api-proxy==0.1.6"], cwd=APP, env=proxy_env)
+    run([".venv-proxy/bin/python", "patch_proxy.py"], cwd=APP)
+
+
+def model_path(spec):
+    _, filename, folder, _, _ = spec
+    return MODEL_DIR / folder / Path(filename).name
+
+
+def model_present(spec):
+    path = model_path(spec)
+    return path.is_file() and path.stat().st_size == spec[3]
+
+
+def fetch_model(spec):
+    repository, filename, _, size, digest = spec
+    destination = model_path(spec)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if model_present(spec):
+        log(f"model present {destination.name}")
+        return
+    url = f"https://huggingface.co/{repository}/resolve/main/{filename}?download=true"
+    partial = destination.with_suffix(destination.suffix + ".part")
+    for attempt in range(1, 4):
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            log(f"downloading {destination.name} (attempt {attempt})")
+            with urllib.request.urlopen(url, timeout=120) as response, partial.open("wb") as out:
+                while True:
+                    chunk = response.read(1 << 20)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    hasher.update(chunk)
+                    total += len(chunk)
+            if total == size and hasher.hexdigest() == digest:
+                partial.replace(destination)
+                log(f"model verified {destination.name}")
+                return
+            log(f"integrity mismatch {destination.name}: size {total}")
+        except Exception as error:
+            log(f"download error {destination.name}: {error}")
+        partial.unlink(missing_ok=True)
+    raise RuntimeError(f"could not fetch {destination.name}")
+
+
+def download_models():
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for future in [pool.submit(fetch_model, spec) for spec in MODELS]:
+            future.result()
+
+
+def stop_process(process):
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    except ProcessLookupError:
+        process.wait()
+
+
+def start(command, *, cwd=None, env=None, log_path=None, cleanup=None):
+    with ExitStack() as streams:
+        stdout = streams.enter_context(open(log_path, "w")) if log_path else None
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=stdout, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+    if cleanup is not None:
+        cleanup.callback(stop_process, process)
+    return process
+
+
+def start_services(password, public_origin=None, *, model_config=None, cleanup=None):
+    comfy_args = [sys.executable, "main.py", "--listen", "127.0.0.1", "--port", str(COMFY_PORT)]
+    if cleanup is None:
+        for pattern in ("main.py --enable-manager", "comfy-api-proxy", "next-server", "next start", "filebrowser"):
+            kill_matching(pattern)
+        time.sleep(3)
+        comfy_args.insert(2, "--enable-manager")
+    if model_config is not None:
+        comfy_args.extend(["--extra-model-paths-config", str(model_config)])
+    comfy = start(
+        comfy_args, cwd=COMFY, cleanup=cleanup,
+        log_path=None if cleanup is not None else "/tmp/comfyui.log",
+    )
+    wait_for(f"http://127.0.0.1:{COMFY_PORT}/system_stats", "ComfyUI", process=comfy)
+
+    _, body = http_get(f"http://127.0.0.1:{COMFY_PORT}/object_info", timeout=60)
+    info = json.loads(body)
+    missing = [name for name in REQUIRED_NODES if name not in info]
+    if missing:
+        raise RuntimeError(f"ComfyUI is missing nodes: {missing}. Check the startup logs.")
+
+    proxy = start(
+        [str(APP / ".venv-proxy/bin/comfy-api-proxy"), "run", "--comfyui",
+         f"http://127.0.0.1:{COMFY_PORT}", "--max-upload-mb", "500"],
+        cwd=APP, cleanup=cleanup, log_path=None if cleanup is not None else "/tmp/proxy.log",
+    )
+    wait_for(f"http://127.0.0.1:{PROXY_PORT}/api/v2/health", "comfy-api-proxy", process=proxy)
+
+    env = dict(
+        os.environ,
+        COMFY_BASE_URL=f"http://127.0.0.1:{PROXY_PORT}",
+        COMFY_ROUTER_BASE_URL=f"http://127.0.0.1:{PROXY_PORT}",
+        COMFYUI_URL=f"http://127.0.0.1:{COMFY_PORT}",
+        OPENJUTSU_PASSWORD=password,
+        NEXT_TELEMETRY_DISABLED="1",
+    )
+    if public_origin is not None:
+        env.update(OPENJUTSU_PUBLIC_ORIGIN=public_origin, OPENJUTSU_TRUST_FORWARDED_HOST="1")
+    else:
+        env.pop("OPENJUTSU_PUBLIC_ORIGIN", None)
+        env.pop("OPENJUTSU_TRUST_FORWARDED_HOST", None)
+    host = "127.0.0.1" if cleanup is not None else "0.0.0.0"
+    openjutsu = start(
+        [str(APP / "node_modules/.bin/next"), "start", "--hostname", host, "--port", str(WEB_PORT)],
+        cwd=APP, env=env, cleanup=cleanup, log_path=None if cleanup is not None else "/tmp/openjutsu.log",
+    )
+    auth = {"Authorization": "Basic " + base64.b64encode(f"openjutsu:{password}".encode()).decode()}
+    wait_for(f"http://127.0.0.1:{WEB_PORT}/api/models", "OpenJutsu", headers=auth, process=openjutsu)
+    return {"ComfyUI": comfy, "comfy-api-proxy": proxy, "OpenJutsu": openjutsu}
+
+
+def terminate(_signal, _frame):
+    raise SystemExit(0)
+
+
+def run_serverless():
+    password = os.environ.get("OPENJUTSU_PASSWORD")
+    if not password:
+        raise RuntimeError("Set OPENJUTSU_PASSWORD in the Serverless endpoint.")
+    missing = [str(model_path(spec)) for spec in MODELS if not model_present(spec)]
+    if missing:
+        raise RuntimeError("Model files are missing or incomplete. Populate the model volume: "
+                           + ", ".join(missing))
+
+    signal.signal(signal.SIGTERM, terminate)
+    with ExitStack() as cleanup:
+        folder = Path(cleanup.enter_context(TemporaryDirectory(prefix="character-replace-config-")))
+        model_config = folder / "models.yaml"
+        # JSON is valid YAML and handles spaces and escaping in paths.
+        paths = {folder_name: str(MODEL_DIR.resolve() / folder_name) for _, _, folder_name, _, _ in MODELS}
+        model_config.write_text(json.dumps({"character_replace": paths}), encoding="utf-8")
+        services = start_services(password, model_config=model_config, cleanup=cleanup)
+        env = dict(os.environ, OPENJUTSU_API_ORIGIN=f"http://127.0.0.1:{WEB_PORT}")
+        env.pop("OPENJUTSU_PUBLIC_ORIGIN", None)
+        handler = start(
+            [os.environ.get("RUNPOD_HANDLER_PYTHON", sys.executable), "-u", "-m", "worker.runpod_worker_handler"],
+            env=env, cleanup=cleanup,
+        )
+        while True:
+            for name, process in services.items():
+                if process.poll() is not None:
+                    raise RuntimeError(f"{name} stopped unexpectedly (exit {process.returncode}).")
+            try:
+                return handler.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install-only", action="store_true")
+    mode.add_argument("--download-models-only", action="store_true")
+    mode.add_argument("--serverless", action="store_true")
+    parser.add_argument("--skip-models", action="store_true")
+    parser.add_argument("public_origin", nargs="?")
+    parser.add_argument("password", nargs="?")
+    args = parser.parse_args(argv)
+
+    if args.serverless:
+        return run_serverless()
+    if args.download_models_only:
+        download_models()
+        return 0
+    if not args.install_only and (not args.public_origin or not args.password):
+        parser.error("Pod startup requires a public origin and an OpenJutsu password.")
+
+    install_system_tools()
+    install_nodes()
+    build_app()
+    if args.install_only:
+        return 0
+    if not args.skip_models:
+        download_models()
+    origin = args.public_origin.rstrip("/")
+    start_services(args.password, origin)
+    log(f"DONE. Open {origin}  (user: openjutsu)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
