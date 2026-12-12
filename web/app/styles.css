@@ -48,6 +48,7 @@ svg { flex-shrink: 0; }
 .sidebar-top { display: flex; align-items: center; justify-content: space-between; gap: .4rem; padding-inline: .2rem; }
 .brand { display: inline-flex; gap: .58rem; align-items: center; color: var(--ink); text-decoration: none; font-size: .9rem; line-height: 1; }
 .brand-mark { display: inline-grid; flex: none; width: 2rem; height: 2rem; place-items: center; color: var(--accent); border: 1px solid #4d3b7c; border-radius: 7px; background: #201834; }
+.mobile-brand { display: none; }
 .sidebar-toggle { width: 1.9rem; min-height: 1.9rem; border-color: transparent; background: transparent; }
 .sidebar nav { display: grid; gap: .2rem; }
 .sidebar nav a, .sidebar nav button { width: 100%; display: flex; justify-content: flex-start; align-items: center; gap: .65rem; min-height: 2.5rem; padding: .42rem .6rem; background: transparent; border: 1px solid transparent; border-radius: 7px; font-size: .8rem; text-decoration: none; color: var(--muted); }
@@ -333,7 +334,7 @@ textarea { resize: vertical; min-height: 4.5rem; }
 @media (max-width: 900px) {
   .app-shell, .sidebar-collapsed { grid-template-columns: 3.9rem minmax(0, 1fr); }
   .sidebar { padding-inline: .45rem; }
-  .brand strong, .sidebar nav span, .sidebar-toggle { display: none; }
+  .sidebar .brand strong, .sidebar nav span, .sidebar-toggle { display: none; }
   .sidebar-top { justify-content: center; }
   .sidebar nav a, .sidebar nav button { justify-content: center; padding-inline: 0; }
   .creation-layout { grid-template-columns: minmax(0, 1fr); }
@@ -352,9 +353,13 @@ textarea { resize: vertical; min-height: 4.5rem; }
   .sidebar > nav:not(.sidebar-footer) { height: 100%; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
   .sidebar nav a, .sidebar nav button { height: 100%; flex-direction: column; gap: .15rem; font-size: .62rem; }
   .sidebar nav span, .sidebar-collapsed .sidebar nav span { display: inline; }
-  .topbar { position: static; align-items: flex-start; }
-  .topbar .eyebrow, .topbar h1 { display: none; }
-  .topbar { justify-content: flex-end; }
+  .topbar { position: static; align-items: center; gap: .75rem; }
+  .studio-heading { min-width: 0; }
+  .topbar .eyebrow { display: none; }
+  .topbar .mobile-brand { display: inline-flex; gap: .4rem; font-size: 1.05rem; }
+  .topbar .mobile-brand strong { display: inline; }
+  .topbar .mobile-brand .brand-mark { width: 1.65rem; height: 1.65rem; }
+  .topbar h1 { margin-top: .3rem; color: #b2b2bd; font-size: .78rem; }
   .actions { justify-content: flex-end; }
   .actions > button:not(.primary):not(.account-button) { display: none; }
   .workspace { padding: .7rem; }
