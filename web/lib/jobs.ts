@@ -145,6 +145,8 @@ export async function submitJob(request: Request) {
   }
   const targets = picked ? parseTargets(data.targets, durationSeconds) : null;
   if (picked && !targets) throw new ApiError(400, "The people you picked could not be read. Pick them again.");
+  // The browser saw only this one person, so the worker may skip its own people analysis.
+  const onlyPerson = targets?.length === 1 && data.onlyPerson === true;
   const creditCost = videoCreditCost(resolution, durationSeconds);
   if (role.length > MAX_CHARACTER_DIRECTION_LENGTH) {
     throw new ApiError(400, `Keep the description to ${MAX_CHARACTER_DIRECTION_LENGTH} characters.`);
@@ -190,6 +192,7 @@ export async function submitJob(request: Request) {
   const status = await dispatchRender(runpod, id, {
     video_path: intent.video_path, image_path: intent.image_path, role, resolution, duration_seconds: durationSeconds, seed,
     ...(targets ? { targets } : {}),
+    ...(onlyPerson ? { only_person: true } : {}),
   });
   return json({ id, status }, 202);
 }

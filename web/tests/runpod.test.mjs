@@ -464,7 +464,7 @@ test("the old approval action cannot dispatch", async t => {
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-const { groupSightings, parseTargets, targetHints } = await import("../lib/people-groups.ts");
+const { groupSightings, onlyPersonSeen, parseTargets, targetHints } = await import("../lib/people-groups.ts");
 const left = [0.1, 0.16, 0.2, 0.78];
 const right = [0.6, 0.16, 0.2, 0.78];
 
@@ -476,13 +476,35 @@ test("picked people are stored with the job and sent to the renderer", async t =
     assert.deepEqual(input.targets, targets);
     assert.equal(input.role, "the selected person", "A description is optional once people are picked.");
     assert.equal("phase" in input, false);
+    assert.equal("only_person" in input, false, "Two picked people always need the analysis.");
     return Response.json({ id: "render-123", status: "IN_QUEUE" });
   });
-  const response = await submitJob(submitRequest(publicId, { role: "", targets }));
+  const response = await submitJob(submitRequest(publicId, { role: "", targets, onlyPerson: true }));
   assert.equal(response.status, 202);
   const insert = queries.find(q => q.sql.includes("INSERT INTO character_jobs"));
   assert.deepEqual(JSON.parse(insert.values[10]), targets);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("a sole picked person lets the worker skip its people analysis", async t => {
+  startTest(t);
+  const inputs = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    inputs.push(JSON.parse(options.body).input);
+    return Response.json({ id: "render-123", status: "IN_QUEUE" });
+  });
+  await submitJob(submitRequest(publicId, { targets: [[[0.5, ...left]]], onlyPerson: true }));
+  assert.equal(inputs[0].only_person, true);
+  await submitJob(submitRequest("33333333-3333-4333-8333-333333333333", { targets: [[[0.5, ...left]]], onlyPerson: "yes" }));
+  assert.equal("only_person" in (inputs[1] ?? {}), false);
+});
+
+test("only a lone listed person with no other sighting in the rendered part counts as alone", () => {
+  assert.equal(onlyPersonSeen(1, [], 6), true);
+  assert.equal(onlyPersonSeen(1, [7.5], 6), true, "Someone seen after the rendered part does not matter.");
+  assert.equal(onlyPersonSeen(1, [3], 6), false, "A brief or small sighting keeps the analysis.");
+  assert.equal(onlyPersonSeen(2, [], 6), false);
+  assert.equal(onlyPersonSeen(0, [], 6), false);
 });
 
 test("malformed picks are rejected before credits are reserved", async t => {

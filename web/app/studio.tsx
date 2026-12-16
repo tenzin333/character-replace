@@ -10,9 +10,8 @@ import {
   LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MIN_VIDEO_DURATION_SECONDS,
   VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "../lib/job-limits";
-import { PeoplePicker } from "./candidate-picker";
+import { PeoplePicker, type PeopleSelection } from "./candidate-picker";
 import { Icon } from "./icons";
-import type { TargetHint } from "../lib/people-groups";
 import { MediaPicker } from "./media-picker";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -74,7 +73,8 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   const [durationSeconds, setDurationSeconds] = useState(6);
   const [sourceDurationSeconds, setSourceDurationSeconds] = useState<number | null>(null);
   const [consent, setConsent] = useState(false);
-  const [targets, setTargets] = useState<TargetHint[][] | null>(null);
+  const [people, setPeople] = useState<PeopleSelection | null>(null);
+  const targets = people?.targets ?? null;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [uploaded, setUploaded] = useState<{ id: string; video: File; image: File } | null>(null);
   const [activeJobId, setActiveJobId] = useState("");
@@ -123,7 +123,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
         const files = auth!.storage.from(bucket); const results = await Promise.all([files.uploadToSignedUrl(upload.videoUpload.path, upload.videoUpload.token, video), files.uploadToSignedUrl(upload.imageUpload.path, upload.imageUpload.token, image)]);
         if (results.some(result => result.error)) throw new Error("An upload failed. Check the files and try again."); id = upload.id; setUploaded({ id, video, image });
       }
-      setBusy("Adding to queue..."); const result = await api<{ status?: string }>(token, "jobs", { id, role: direction, resolution, durationSeconds, consent, acknowledgeProfanity, acknowledgeNsfwPrompt, ...(targets ? { targets } : {}) });
+      setBusy("Adding to queue..."); const result = await api<{ status?: string }>(token, "jobs", { id, role: direction, resolution, durationSeconds, consent, acknowledgeProfanity, acknowledgeNsfwPrompt, ...(people ? { targets: people.targets, onlyPerson: people.onlyPerson } : {}) });
       if (result.status === "failed") { setUploaded(null); await refresh(); setError("Generation could not start. Your credit was returned."); return; }
       setActiveJobId(id); setConsent(false); setUploaded(null); setMessage(result.status === "submitting" ? "Confirming that your job was added to the queue." : "Your job was added to the generation queue."); await refresh();
     });
@@ -134,7 +134,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   const held = heldCredits > 0;
   const blocked = !dashboard?.accepted || (dashboard.credits + heldCredits < creditCost);
   const submitHint = !token ? "Sign in to generate" : !dashboard ? "Checking account..." : held ? "Starting this closes the previous review job and returns its reserved credits" : dashboard.credits < creditCost ? `${creditCost} credits required` : "Failed generations return all reserved credits";
-  const clearDraft = () => { setVideo(null); setImage(null); setDirection(""); setAcknowledgedPrompt(""); setResolution("480p"); setDurationSeconds(6); setSourceDurationSeconds(null); setConsent(false); setTargets(null); setUploaded(null); setActiveJobId(""); };
+  const clearDraft = () => { setVideo(null); setImage(null); setDirection(""); setAcknowledgedPrompt(""); setResolution("480p"); setDurationSeconds(6); setSourceDurationSeconds(null); setConsent(false); setPeople(null); setUploaded(null); setActiveJobId(""); };
 
   return <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
     <aside className="sidebar"><div className="sidebar-top"><Link className="brand" href="/" aria-label="Riborn home"><span className="brand-mark"><Icon name="brand" size={19} /></span><strong>Riborn.</strong></Link><button type="button" className="icon-button sidebar-toggle" aria-label={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"} onClick={() => setSidebarCollapsed(value => !value)}><Icon name="panel" size={17} /></button></div>
@@ -157,7 +157,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
             <div className="creation-column"><div className="section-title"><div><span className="step">01</span><h2>Source motion</h2></div><p>Upload a source video with audio. Select its output length below the preview.</p></div>
               <form onSubmit={submit} aria-busy={Boolean(busy)}><div className="media-grid"><MediaPicker kind="video" file={video} disabled={Boolean(busy)} sourceDuration={sourceDurationSeconds || undefined} selectedDuration={durationSeconds} onDurationChange={setDurationSeconds} onChange={(file, duration) => { setVideo(file); setDirection(""); setAcknowledgedPrompt(""); setSourceDurationSeconds(duration || null); if (duration) setDurationSeconds(Math.max(MIN_VIDEO_DURATION_SECONDS, Math.min(Math.floor(duration), 300))); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /><MediaPicker kind="image" file={image} disabled={Boolean(busy)} onChange={file => { setImage(file); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /></div>
                 <div className="settings-row"><div className="setting-copy"><span className="step">02</span><div><h2>Output quality</h2><p>{durationSeconds} second clip</p></div></div><div className="output-settings"><fieldset className="resolution-options" disabled={Boolean(busy)}><legend className="sr-only">Output resolution</legend>{VIDEO_RESOLUTIONS.map(value => <label key={value} className={resolution === value ? "selected-option" : ""}><input type="radio" name="resolution" value={value} checked={resolution === value} onChange={() => setResolution(value)} /><span>{value}</span></label>)}</fieldset></div></div>
-                <div className="advanced is-open"><div className="advanced-content"><fieldset className="people-field" disabled={Boolean(busy)}><legend>Who should be replaced?</legend><small>Tick every entry that shows the person to replace. People you leave unticked stay as they are.</small><PeoplePicker video={video} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setTargets} /></fieldset><label>{targets ? "Describe the person (optional)" : "Describe the person"}<textarea name="role" rows={2} required={!targets} maxLength={MAX_CHARACTER_DIRECTION_LENGTH} placeholder="the lead dancer - person in a striped shirt" value={direction} onChange={event => { setDirection(event.currentTarget.value); setAcknowledgedPrompt(""); }} disabled={Boolean(busy)} /><small>{targets ? "Optional with people ticked above. " : "Use “role - appearance” when nobody is ticked above. "}{direction.length}/{MAX_CHARACTER_DIRECTION_LENGTH}</small></label></div></div>
+                <div className="advanced is-open"><div className="advanced-content"><fieldset className="people-field" disabled={Boolean(busy)}><legend>Who should be replaced?</legend><small>Tick every entry that shows the person to replace. People you leave unticked stay as they are.</small><PeoplePicker video={video} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setPeople} /></fieldset><label>{targets ? "Describe the person (optional)" : "Describe the person"}<textarea name="role" rows={2} required={!targets} maxLength={MAX_CHARACTER_DIRECTION_LENGTH} placeholder="the lead dancer - person in a striped shirt" value={direction} onChange={event => { setDirection(event.currentTarget.value); setAcknowledgedPrompt(""); }} disabled={Boolean(busy)} /><small>{targets ? "Optional with people ticked above. " : "Use “role - appearance” when nobody is ticked above. "}{direction.length}/{MAX_CHARACTER_DIRECTION_LENGTH}</small></label></div></div>
                 {hasPromptWarning && <div className="notice prompt-warning">
                   <div role="status">
                     {hasNsfwTerms && <p>{NSFW_PROMPT_WARNING}</p>}

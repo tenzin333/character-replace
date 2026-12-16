@@ -16,6 +16,8 @@ export type RenderInput = {
   seed: number;
   // Per picked person, [seconds, x, y, width, height] where the browser saw them.
   targets?: TargetHint[][];
+  // The browser saw no one but the single picked person; the worker may skip its people analysis.
+  only_person?: true;
 };
 const MAX_CANDIDATES = 60;
 // Rows from the earlier choose-after-analysis flow still list their candidates for cleanup.

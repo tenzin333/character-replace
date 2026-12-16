@@ -113,3 +113,11 @@ export function parseTargets(value: unknown, durationSeconds: number): TargetHin
       && hint[1] + hint[3] <= 1.001 && hint[2] + hint[4] <= 1.001));
   return valid ? value as TargetHint[][] : null;
 }
+
+/**
+ * Whether the scan saw exactly one listed person and no one else in the rendered part, not even briefly
+ * or small. Then the worker can skip its own people analysis; anything else seen keeps it.
+ */
+export function onlyPersonSeen(listed: number, others: number[], durationSeconds: number) {
+  return listed === 1 && !others.some(t => t <= durationSeconds);
+}

@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { targetHints, type TargetHint } from "../lib/people-groups";
-import { scanPeople, type FoundPerson } from "./people-scan";
+import { onlyPersonSeen, targetHints, type TargetHint } from "../lib/people-groups";
+import { scanPeople, type ScanResult } from "./people-scan";
 
 type Props = {
   video: File | null;
@@ -10,13 +10,16 @@ type Props = {
   durationSeconds: number;
   disabled: boolean;
   /** The chosen people's hints, or null when nobody is chosen or the scan is unavailable. */
-  onChange: (targets: TargetHint[][] | null) => void;
+  onChange: (selection: PeopleSelection | null) => void;
 };
+
+/** onlyPerson: the one chosen person is the only person seen at all in the rendered part. */
+export type PeopleSelection = { targets: TargetHint[][]; onlyPerson: boolean };
 
 type Scan =
   | { state: "idle" }
   | { state: "scanning"; progress: number }
-  | { state: "done"; people: FoundPerson[] }
+  | ({ state: "done" } & ScanResult)
   | { state: "failed"; message: string };
 
 function timecode(value: number) {
@@ -35,7 +38,7 @@ export function PeoplePicker({ video, durationSeconds, disabled, onChange }: Pro
     const controller = new AbortController();
     setScan({ state: "scanning", progress: 0 });
     scanPeople(video, progress => setScan({ state: "scanning", progress }), controller.signal)
-      .then(people => setScan({ state: "done", people }))
+      .then(result => setScan({ state: "done", ...result }))
       .catch(error => {
         if (controller.signal.aborted) return;
         setScan({ state: "failed", message: error instanceof Error ? error.message : "People detection is unavailable." });
@@ -46,9 +49,10 @@ export function PeoplePicker({ video, durationSeconds, disabled, onChange }: Pro
   const people = scan.state === "done" ? scan.people.filter(person => person.firstSeconds <= durationSeconds) : [];
   const chosen = people.filter(person => selected.includes(person.id));
   const hints = chosen.map(person => targetHints(person, durationSeconds)).filter(target => target.length);
-  const key = JSON.stringify(hints);
-  // Report only when the chosen hints actually change.
-  useEffect(() => { onChange(hints.length ? hints : null); }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  const onlyPerson = hints.length === 1 && scan.state === "done" && onlyPersonSeen(people.length, scan.others, durationSeconds);
+  const key = JSON.stringify([hints, onlyPerson]);
+  // Report only when the selection actually changes.
+  useEffect(() => { onChange(hints.length ? { targets: hints, onlyPerson } : null); }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function toggle(id: number) {
     setSelected(previous => previous.includes(id) ? previous.filter(value => value !== id) : [...previous, id]);
