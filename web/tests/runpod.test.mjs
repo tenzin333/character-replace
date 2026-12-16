@@ -61,7 +61,7 @@ async function query(sql, values) {
     const job = jobs.get(values[0]);
     return { rows: job?.owner_id === values[1] && job.status === "completed" ? [{ result_path: job.result_path }] : [] };
   }
-  if (sql.includes("AS legacy_review")) return { rows: [{ legacy_review: heldReview, attempts: 0 }] };
+  if (sql.includes("AS legacy_review")) return { rows: [{ legacy_review: heldReview }] };
   if (sql.includes("FROM upload_intents")) {
     const folder = `${ownerId}/${values[0]}`;
     return { rows: [{ video_path: `${folder}/source.mp4`, image_path: `${folder}/reference.jpg` }] };

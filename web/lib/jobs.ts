@@ -96,12 +96,10 @@ export async function prepareUpload(request: Request) {
     const { rows: [current] } = await db.query("SELECT credits, suspended FROM beta_accounts WHERE id = $1 FOR UPDATE", [user.id]);
     if (current.suspended) throw new ApiError(403, "This account does not have access.");
     const { rows: [quota] } = await db.query(
-      `SELECT EXISTS (SELECT 1 FROM character_jobs WHERE owner_id = $1 AND status = ANY($2::text[]) AND moderation_reason IS NULL) AS legacy_review,
-       (SELECT count(*)::int FROM upload_intents WHERE owner_id = $1 AND created_at > now() - interval '3 hours') AS attempts`,
+      `SELECT EXISTS (SELECT 1 FROM character_jobs WHERE owner_id = $1 AND status = ANY($2::text[]) AND moderation_reason IS NULL) AS legacy_review`,
       [user.id, LEGACY_REVIEW_STATUSES],
     );
     if (current.credits < 1 && !quota.legacy_review) throw new ApiError(402, "You need one available credit.");
-    if (quota.attempts >= 6) throw new ApiError(429, "Upload limit reached. Try again later.");
     await db.query(
       "INSERT INTO upload_intents (id, owner_id, video_path, image_path) VALUES ($1,$2,$3,$4)",
       [id, user.id, videoPath, imagePath],
