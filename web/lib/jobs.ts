@@ -97,7 +97,7 @@ export async function prepareUpload(request: Request) {
     if (current.suspended) throw new ApiError(403, "This account does not have access.");
     const { rows: [quota] } = await db.query(
       `SELECT EXISTS (SELECT 1 FROM character_jobs WHERE owner_id = $1 AND status = ANY($2::text[]) AND moderation_reason IS NULL) AS legacy_review,
-       (SELECT count(*)::int FROM upload_intents WHERE owner_id = $1 AND created_at > now() - interval '2 hours') AS attempts`,
+       (SELECT count(*)::int FROM upload_intents WHERE owner_id = $1 AND created_at > now() - interval '3 hours') AS attempts`,
       [user.id, LEGACY_REVIEW_STATUSES],
     );
     if (current.credits < 1 && !quota.legacy_review) throw new ApiError(402, "You need one available credit.");
