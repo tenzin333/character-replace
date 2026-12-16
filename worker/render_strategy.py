@@ -79,7 +79,11 @@ def select_render_strategy(analysis):
 
 
 def selection_candidates(analysis):
-    """Return selectable track records from one analysis, including non-role matches."""
+    """Return selectable track records from one analysis, including non-role matches.
+
+    A candidate's position in this list is its appearance ID, so the analysis phase
+    and the render phase must call this on the same stored analysis.
+    """
     candidates = []
     seen = set()
     for person in _validated_people(analysis):
@@ -87,7 +91,8 @@ def selection_candidates(analysis):
         if appearance in seen:
             raise StrategySelectionFailed("OpenJutsu returned duplicate appearances.")
         seen.add(appearance)
-        if person["on"]:
+        # Brief, small flickers are never drawn by H3, so offering them only adds noise.
+        if person["on"] and _meaningful(person):
             candidates.append(person)
     return candidates
 

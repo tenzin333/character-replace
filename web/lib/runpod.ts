@@ -13,14 +13,20 @@ export type RenderInput = {
   resolution: VideoResolution;
   duration_seconds: number;
   seed: number;
+  // analyze: find the people and wait for the owner's choice; render: replace the chosen appearances.
+  phase: "analyze" | "render";
+  appearance_ids?: number[];
 };
+export const MAX_CANDIDATES = 60;
+export type Candidate = { appearance_id: number; start_seconds: number; end_seconds: number; suggested: boolean };
 export type Submission =
   | { kind: "accepted"; jobId: string }
   | { kind: "rejected" | "uncertain"; status?: number };
 export type RenderOutcome =
   | { status: "completed"; resultPath: string }
   | { status: "output_review"; resultPath: string; reason: "nsfw" | "scan_unavailable" }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string }
+  | { status: "awaiting_selection"; candidates: Candidate[] };
 
 export type RenderLifecycleStatus = "pending" | "in_progress";
 
@@ -101,6 +107,12 @@ export function renderOutcome(payload: unknown, expectedPath: string): RenderOut
         && output.failure_code === "target_unconfirmed") {
       return { status: "failed", error: TARGET_UNCONFIRMED_ERROR };
     }
+    if (output && typeof output === "object" && "analysis_path" in output) {
+      const candidates = "candidates" in output ? parseCandidates(output.candidates) : null;
+      return output.analysis_path === expectedPath.replace(/result\.mp4$/, "analysis.json") && candidates
+        ? { status: "awaiting_selection", candidates }
+        : { status: "failed", error: "The people analysis returned no usable candidates." };
+    }
     if (!output || typeof output !== "object" || !("result_path" in output) || output.result_path !== expectedPath) {
       return { status: "failed", error: "The renderer returned no usable output." };
     }
@@ -113,6 +125,17 @@ export function renderOutcome(payload: unknown, expectedPath: string): RenderOut
   if (payload.status === "CANCELLED") return { status: "failed", error: "The render was canceled." };
   if (payload.status === "FAILED") return { status: "failed", error: "The renderer could not complete this job." };
   return null;
+}
+
+export function parseCandidates(value: unknown): Candidate[] | null {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_CANDIDATES) return null;
+  const valid = value.every((item, index) => item && typeof item === "object"
+    && item.appearance_id === index
+    && Number.isFinite(item.start_seconds) && item.start_seconds >= 0
+    && Number.isFinite(item.end_seconds) && item.end_seconds >= item.start_seconds
+    && typeof item.suggested === "boolean");
+  return valid ? value.map(({ appearance_id, start_seconds, end_seconds, suggested }) =>
+    ({ appearance_id, start_seconds, end_seconds, suggested })) : null;
 }
 
 export function renderLifecycleStatus(payload: unknown): RenderLifecycleStatus | null {

@@ -4,7 +4,10 @@ import { useState } from "react";
 
 export type Candidate = {
   appearanceId: number;
-  timestampSeconds: number;
+  startSeconds: number;
+  endSeconds: number;
+  /** The analysis matched this appearance to the description; it starts selected. */
+  suggested: boolean;
   thumbnailUrl: string;
 };
 
@@ -12,17 +15,26 @@ type Props = {
   analysisId: string;
   candidates: readonly Candidate[];
   onConfirm: (analysisId: string, appearanceIds: number[]) => Promise<void>;
+  onImageError?: () => void;
 };
 
 export function CandidatePicker(props: Props) {
   return <Selection key={props.analysisId} {...props} />;
 }
 
-function Selection({ analysisId, candidates, onConfirm }: Props) {
-  const [selected, setSelected] = useState<number[]>([]);
+function timecode(value: number) {
+  const seconds = Math.floor(value);
+  return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+
+function Selection({ analysisId, candidates, onConfirm, onImageError }: Props) {
+  const [selected, setSelected] = useState<number[]>(
+    () => candidates.filter(candidate => candidate.suggested).map(candidate => candidate.appearanceId),
+  );
   const [previewId, setPreviewId] = useState<number>();
   const [phase, setPhase] = useState<"selecting" | "sending" | "confirmed">("selecting");
   const [error, setError] = useState("");
+  const ordered = [...candidates].sort((left, right) => left.startSeconds - right.startSeconds || left.appearanceId - right.appearanceId);
   const preview = candidates.find(candidate => candidate.appearanceId === previewId);
   const locked = phase !== "selecting";
 
@@ -46,27 +58,25 @@ function Selection({ analysisId, candidates, onConfirm }: Props) {
     }
   }
 
-  return <section className="panel candidate-picker" aria-label="Target selection">
+  return <section className="candidate-picker" aria-label="Target selection">
     <h2>Who should be replaced?</h2>
     {candidates.length ? <>
-      <p>Select every appearance of the same person, then confirm once.</p>
+      <p>Select every appearance of the person to replace, then confirm once. Unselected people stay as they are.</p>
       <div className="candidate-grid">
-        {candidates.map(({ appearanceId, timestampSeconds, thumbnailUrl }, index) => {
-          const seconds = Math.floor(timestampSeconds);
-          const time = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-          return <label key={appearanceId}>
-            <img src={thumbnailUrl} alt="" loading="lazy" />
+        {ordered.map(({ appearanceId, startSeconds, endSeconds, suggested, thumbnailUrl }, index) =>
+          <label key={appearanceId} onMouseEnter={() => setPreviewId(appearanceId)}>
+            <img src={thumbnailUrl} alt={`Person ${index + 1}, on screen from ${timecode(startSeconds)} to ${timecode(endSeconds)}`} loading="lazy" onError={onImageError} />
             <span><input type="checkbox" checked={selected.includes(appearanceId)}
-              disabled={locked} onChange={() => toggle(appearanceId)} />
-              Appearance {index + 1} · {time}</span>
-          </label>;
-        })}
+              disabled={locked} onChange={() => toggle(appearanceId)} onFocus={() => setPreviewId(appearanceId)} />
+              {timecode(startSeconds)}–{timecode(endSeconds)}{suggested && <small className="candidate-match">Matches description</small>}</span>
+          </label>)}
       </div>
-      {preview && <img className="candidate-preview" src={preview.thumbnailUrl} alt="Larger preview of the last inspected appearance" />}
-      {error && <p role="alert">{error}</p>}
+      {preview && <img className="candidate-preview" src={preview.thumbnailUrl} alt="Larger preview of the last inspected person" />}
+      {error && <p className="error" role="alert">{error}</p>}
       <button type="button" className="primary" disabled={locked || !selected.length} onClick={confirm}>
-        {phase === "confirmed" ? "Selection confirmed" : phase === "sending" ? "Confirming…" : "Replace selected person"}
+        {phase === "confirmed" ? "Selection confirmed" : phase === "sending" ? "Confirming…"
+          : selected.length ? `Replace ${selected.length} selected ${selected.length === 1 ? "appearance" : "appearances"}` : "Select someone to replace"}
       </button>
-    </> : <p role="status">No selectable appearances were found in this section.</p>}
+    </> : <p role="status">No selectable people were found in this section.</p>}
   </section>;
 }

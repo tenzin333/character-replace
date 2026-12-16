@@ -9,6 +9,13 @@ For Vercel, follow the [web deployment guide](VERCEL_DEPLOYMENT.md).
 
 ## Provision the beta
 
+For target selection, apply migration `012_target_selection.sql`, deploy a
+freshly built Runpod worker, then deploy the web app. The worker saves each
+job's people analysis, person pictures and tracks next to its private inputs,
+and restores the tracks into ComfyUI's temp folder for the render, so the
+render may run on a different worker than the analysis. Requests from an older
+web app carry no phase and keep the automatic single-pass render.
+
 For video moderation, apply migration `011_content_moderation.sql`, deploy the
 web app, then deploy a freshly built Runpod worker. During rollout, a result
 from an older worker without a scan verdict is held for manual review. The

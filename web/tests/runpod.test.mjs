@@ -27,6 +27,21 @@ const settledRender = sql => sql.includes("moderation_reason = $7");
 
 async function query(sql, values) {
   queries.push({ sql, values });
+  if (sql.includes("SET status = 'awaiting_selection'")) {
+    const job = jobs.get(values[0]);
+    if (!job || !["submitting", "pending", "in_progress"].includes(job.status)) return { rowCount: 0 };
+    Object.assign(job, { status: "awaiting_selection", provider_id: values[1], candidates: JSON.parse(values[3]) });
+    return { rowCount: 1 };
+  }
+  if (sql.includes("status = 'awaiting_selection' FOR UPDATE")) {
+    const job = jobs.get(values[0]);
+    return { rows: job?.owner_id === values[1] && job.status === "awaiting_selection" ? [job] : [] };
+  }
+  if (sql.includes("selected_appearances = $4")) {
+    const job = jobs.get(values[0]);
+    Object.assign(job, { status: "submitting", provider_id: values[2], selected_appearances: values[3] });
+    return { rowCount: 1 };
+  }
   if (sql.includes("SET appeal_text =") || sql.includes("appeal_reviewer =")) {
     const job = jobs.get(values[0]);
     const submitting = sql.includes("SET appeal_text =");
@@ -113,7 +128,7 @@ mock.module(new URL("server.ts", libUrl).href, {
     VIDEO_TYPES: { mp4: 100 },
   },
 });
-const { download, playback, prepareUpload, reviewJob, submitJob } = await import("../lib/jobs.ts");
+const { confirmSelection, download, playback, prepareUpload, reviewJob, submitJob } = await import("../lib/jobs.ts");
 const { runpodWebhook, syncAccountRenders } = await import("../lib/runpod-jobs.ts");
 const { renderOutcome } = await import("../lib/runpod.ts");
 const { reviewAppeal, submitAppeal } = await import("../lib/moderation.ts");
@@ -155,6 +170,7 @@ test("submits a new job directly and does not resubmit a duplicate request", asy
       video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`,
       role: "A traveler", resolution: "768p", duration_seconds: 6,
       seed: queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[6],
+      phase: "analyze",
     });
     assert.equal(new URL(payload.webhook).searchParams.get("job"), publicId);
     return Response.json({ id: "render-123", status: "IN_QUEUE" });
@@ -461,5 +477,85 @@ test("the old approval action cannot dispatch", async t => {
     body: JSON.stringify({ id: publicId, action: "approve", status: "input_review" }),
   })), { status: 400 });
   assert.equal(queries.some(q => q.sql.includes("Closed when a new render")), false);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+const candidates = [
+  { appearance_id: 0, start_seconds: 0, end_seconds: 2.5, suggested: true },
+  { appearance_id: 1, start_seconds: 3, end_seconds: 6, suggested: false },
+];
+
+test("a finished analysis waits for the owner's choice without settling credits", async t => {
+  startTest(t);
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (options.method === "POST") return Response.json({ id: "analysis-123", status: "IN_QUEUE" });
+    return Response.json({ status: "COMPLETED", output: { analysis_path: `${prefix}/analysis.json`, candidates } });
+  });
+  await submitJob(submitRequest());
+  assert.equal(await syncAccountRenders(ownerId), true);
+  const job = jobs.get(publicId);
+  assert.equal(job.status, "awaiting_selection");
+  assert.deepEqual(job.candidates, candidates);
+  assert.equal(credits, 2, "Reserved credits stay held while the owner chooses.");
+  assert.equal(queries.some(q => settledRender(q.sql)), false);
+});
+
+test("an analysis result is accepted only for its own job folder and well-formed candidates", () => {
+  const expected = `${prefix}/result.mp4`;
+  const completed = output => renderOutcome({ status: "COMPLETED", output }, expected);
+  assert.deepEqual(completed({ analysis_path: `${prefix}/analysis.json`, candidates }),
+    { status: "awaiting_selection", candidates });
+  for (const output of [
+    { analysis_path: `${ownerId}/${secondId}/analysis.json`, candidates },
+    { analysis_path: `${prefix}/analysis.json`, candidates: [] },
+    { analysis_path: `${prefix}/analysis.json`, candidates: [candidates[0], { ...candidates[1], appearance_id: 0 }] },
+    { analysis_path: `${prefix}/analysis.json`, candidates: [{ ...candidates[0], end_seconds: -1 }] },
+  ]) assert.equal(completed(output).status, "failed");
+});
+
+function selectRequest(appearanceIds, id = publicId) {
+  return new Request("https://studio.example/api/select-target", {
+    method: "POST", body: JSON.stringify({ id, appearanceIds }),
+  });
+}
+
+function awaitingJob() {
+  jobs.set(publicId, {
+    public_id: publicId, owner_id: ownerId, status: "awaiting_selection", provider_id: "runpod:test-endpoint:analysis-123",
+    video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`, role: "A traveler",
+    resolution: "768p", duration_seconds: 6, seed: "77", candidates, updated_at: new Date(),
+  });
+}
+
+test("confirming a selection renders exactly the chosen appearances once", async t => {
+  startTest(t);
+  awaitingJob();
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url, "https://api.runpod.ai/v2/test-endpoint/run");
+    assert.deepEqual(JSON.parse(options.body).input, {
+      video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`, role: "A traveler",
+      resolution: "768p", duration_seconds: 6, seed: 77, phase: "render", appearance_ids: [0, 1],
+    });
+    return Response.json({ id: "render-456", status: "IN_QUEUE" });
+  });
+  const response = await confirmSelection(selectRequest([1, 0]));
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { id: publicId, status: "pending" });
+  assert.deepEqual(jobs.get(publicId).selected_appearances, [0, 1]);
+  assert.equal(jobs.get(publicId).provider_id, "runpod:test-endpoint:render-456");
+  await assert.rejects(confirmSelection(selectRequest([0])), { status: 409 });
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("an invalid or foreign selection never dispatches a render", async t => {
+  startTest(t);
+  awaitingJob();
+  const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected provider request"); });
+  for (const ids of [[], [2], [-1], [0, 0], [0.5], ["0"], null]) {
+    await assert.rejects(confirmSelection(selectRequest(ids)), { status: 400 }, JSON.stringify(ids));
+  }
+  jobs.get(publicId).owner_id = secondId;
+  await assert.rejects(confirmSelection(selectRequest([0])), { status: 409 });
+  assert.equal(jobs.get(publicId).status, "awaiting_selection");
   assert.equal(fetch.mock.callCount(), 0);
 });

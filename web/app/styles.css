@@ -23,6 +23,12 @@
 .candidate-grid span { display: flex; align-items: center; gap: .45rem; padding: .5rem; }
 .candidate-grid input { width: auto; accent-color: var(--accent); }
 .candidate-preview { display: block; max-width: 100%; max-height: 18rem; margin: 0 auto 1rem; }
+.candidate-picker h2 { margin: 0 0 .25rem; font-size: 1rem; }
+.candidate-picker p { margin: 0; color: var(--muted); font-size: .78rem; }
+.candidate-picker button.primary { width: 100%; }
+.candidate-grid span { flex-wrap: wrap; font-size: .75rem; }
+.candidate-match { color: var(--green); font-size: .68rem; }
+.output-stage.has-selection { display: block; overflow-y: auto; max-height: 40rem; }
 
 *, *::before, *::after { box-sizing: border-box; }
 html { scroll-padding-top: 1rem; background: var(--page); }

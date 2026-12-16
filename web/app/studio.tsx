@@ -10,6 +10,7 @@ import {
   LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MIN_VIDEO_DURATION_SECONDS,
   VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "../lib/job-limits";
+import { CandidatePicker, type Candidate } from "./candidate-picker";
 import { Icon } from "./icons";
 import { MediaPicker } from "./media-picker";
 
@@ -17,9 +18,9 @@ const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 const auth = url && key ? createClient(url, key) : null;
 const bucket = process.env.NEXT_PUBLIC_SUPABASE_MEDIA_BUCKET || "character-media";
-const statusLabels: Record<string, string> = { input_review: "Review paused", pending: "Queued", submitting: "Adding to queue", in_progress: "Generating", output_review: "Review paused", completed: "Ready", failed: "Failed" };
+const statusLabels: Record<string, string> = { input_review: "Review paused", pending: "Queued", submitting: "Adding to queue", in_progress: "Generating", awaiting_selection: "Choose person", output_review: "Review paused", completed: "Ready", failed: "Failed" };
 
-type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null };
+type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; selection_confirmed?: boolean; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null };
 type Dashboard = { credits: number; accepted: boolean; admin: boolean; packCredits: number | null; jobs: Job[] };
 type Upload = { path: string; token: string };
 type Report = { id: string; status: string | null; job_reference: string | null; email: string; description: string; owner_id: string | null; revoked_at: string | null };
@@ -97,7 +98,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   const activeJob = useMemo(() => {
     const jobs = dashboard?.jobs || [];
     if (activeJobId) return jobs.find(job => job.id === activeJobId);
-    return jobs.find(job => ["submitting", "pending", "in_progress"].includes(job.status));
+    return jobs.find(job => ["submitting", "pending", "in_progress", "awaiting_selection"].includes(job.status));
   }, [dashboard, activeJobId]);
   async function perform(label: string, task: () => Promise<void>) { setBusy(label); setError(""); setMessage(""); try { await task(); } catch (cause) { const text = errorText(cause); setError(text); setToast({ text, tone: "error" }); } finally { setBusy(""); } }
   function openAuth(mode: AuthMode) { setError(""); setAuthMode(mode); }
@@ -122,7 +123,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
       }
       setBusy("Adding to queue..."); const result = await api<{ status?: string }>(token, "jobs", { id, role: direction, resolution, durationSeconds, consent, acknowledgeProfanity, acknowledgeNsfwPrompt });
       if (result.status === "failed") { setUploaded(null); await refresh(); setError("Generation could not start. Your credit was returned."); return; }
-      setActiveJobId(id); setConsent(false); setUploaded(null); setMessage(result.status === "submitting" ? "Confirming that your job was added to the queue." : "Your job was added to the generation queue."); await refresh();
+      setActiveJobId(id); setConsent(false); setUploaded(null); setMessage(result.status === "submitting" ? "Confirming that your job was added to the queue." : "Your video was queued. We will find the people in it so you can choose who to replace."); await refresh();
     });
   }
 
@@ -165,7 +166,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
                 <label className="check consent"><input name="consent" type="checkbox" required={Boolean(token)} checked={consent} onChange={event => setConsent(event.currentTarget.checked)} disabled={Boolean(busy)} /><span>I have rights to these files and permission to use every identifiable person's likeness for this edit.</span></label>
                 <div className="submit-bar"><div><span className="credit-cost"><Icon name="credit" size={15} /> Uses {creditCost} {creditCost === 1 ? "credit" : "credits"}</span><small>{submitHint}</small></div>{token ? <button className="primary generate-button" disabled={Boolean(busy || blocked || !video || !image || !direction.trim() || warningPending || !consent)}><Icon name="sparkle" size={17} /> {busy || "Generate video"}</button> : <button type="button" className="primary generate-button" onClick={() => openAuth("sign-in")}><Icon name="sparkle" size={17} /> Sign in to generate</button>}</div>
               </form></div>
-            <OutputStage token={token} job={activeJob} source={video} busy={busy} perform={perform} />
+            <OutputStage token={token} job={activeJob} source={video} busy={busy} perform={perform} onRefresh={refresh} />
           </section>}
           <RecentCreations jobs={dashboard?.jobs || []} token={token} />
         </>}
@@ -234,7 +235,7 @@ function TermsGate({ token, busy, refresh, perform }: { token: string; busy: str
   return <section className="terms-gate panel"><span className="eyebrow">ONE-TIME SETUP</span><h2>Confirm responsible use</h2><p>Your uploads stay private. Before creating, accept the beta terms and likeness rules.</p><form onSubmit={event => { event.preventDefault(); void perform("Saving...", async () => { await api(token, "accept-terms", { version: POLICY_VERSION, accept: true }); await refresh(); }); }}><label className="check"><input type="checkbox" required /><span>I accept the <Link href="/terms">beta terms and acceptable use rules</Link>.</span></label><button className="primary" disabled={Boolean(busy)}>{busy || "Accept and continue"}</button></form></section>;
 }
 
-function OutputStage({ token, job, source, busy, perform }: { token?: string; job?: Job; source: File | null; busy: string; perform: (label: string, task: () => Promise<void>) => Promise<void> }) {
+function OutputStage({ token, job, source, busy, perform, onRefresh }: { token?: string; job?: Job; source: File | null; busy: string; perform: (label: string, task: () => Promise<void>) => Promise<void>; onRefresh: () => Promise<void> }) {
   const [sourceUrl, setSourceUrl] = useState(""); const sourceVideo = useRef<HTMLVideoElement>(null); const outputVideo = useRef<HTMLVideoElement>(null);
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -244,16 +245,44 @@ function OutputStage({ token, job, source, busy, perform }: { token?: string; jo
   }, [job?.id, job?.status]);
   useEffect(() => { if (!source) { setSourceUrl(""); return; } const objectUrl = URL.createObjectURL(source); setSourceUrl(objectUrl); return () => URL.revokeObjectURL(objectUrl); }, [source]);
   const available = Boolean(job?.status === "completed" && !job.revoked_at && !job.media_deleted_at && token); const processing = job && ["submitting", "pending", "in_progress"].includes(job.status);
+  const selecting = Boolean(job?.status === "awaiting_selection" && token);
+  const analyzing = Boolean(processing && !job?.selection_confirmed);
   const generatedIn = job ? generationDuration(job) : null;
   const waitingFor = job && ["submitting", "pending"].includes(job.status) ? elapsed(job.created_at, now) : null;
   const generatingFor = job?.status === "in_progress" ? elapsed(job.started_at || job.created_at, now) : null;
   const syncPlay = async () => { if (!sourceVideo.current || !outputVideo.current) return; sourceVideo.current.currentTime = outputVideo.current.currentTime = 0; await Promise.allSettled([sourceVideo.current.play(), outputVideo.current.play()]); };
   return <aside className="output-column"><div className="section-title output-title"><div><span className="step">03</span><h2>Output preview</h2></div>{job && <span className={`status-pill ${job.status}`}>{statusLabels[job.status] || job.status}</span>}</div>
-    <div className={`output-stage${available ? " has-output" : ""}`}>{available ? <ResultPlayer token={token!} jobId={job!.id} videoRef={outputVideo} /> : processing ? <div className="processing-state"><span className="processing-orbit"><Icon name="sparkle" size={22} /></span><strong>{job.status === "submitting" ? "Adding your job to the queue" : job.status === "pending" ? "Waiting for an available worker" : "Your video is generating"}</strong><p>{job.status === "pending" ? `${job.queue_position ? `Queue position ${job.queue_position} · ` : ""}Waiting ${waitingFor}` : job.status === "in_progress" ? `Generation time ${generatingFor}` : `Queue request pending · ${waitingFor}`}</p><small>Queue position is based on active Riborn jobs and may change as workers become available.</small><div className="progress-track"><span /></div></div> : job?.status === "output_review" && job.moderation_reason ? <div className="empty-output failed-output"><Icon name="shield" size={25} /><strong>Video held for moderation</strong><p>{moderationMessage(job.moderation_reason)}</p><Link href="/history">View appeal options in History</Link></div> : job?.status === "failed" ? <div className="empty-output failed-output"><Icon name="warning" size={25} /><strong>Generation failed</strong><p>{job.submission_rejected ? "The render service could not start this request. Your credit was returned." : job.appeal_decision === "denied" ? "Appeal denied. Reserved credits were returned." : job.target_error || "Try again with the same or different media."}</p></div> : <div className="empty-output"><span className="play-mark"><Icon name="play" size={22} /></span><strong>Your creation appears here</strong><p>Add a source video and reference image, then generate.</p></div>}</div>
+    <div className={`output-stage${available ? " has-output" : selecting ? " has-selection" : ""}`}>{available ? <ResultPlayer token={token!} jobId={job!.id} videoRef={outputVideo} /> : selecting ? <TargetSelection key={job!.id} token={token!} jobId={job!.id} onConfirmed={onRefresh} /> : processing ? <div className="processing-state"><span className="processing-orbit"><Icon name="sparkle" size={22} /></span><strong>{job.status === "submitting" ? "Adding your job to the queue" : job.status === "pending" ? "Waiting for an available worker" : analyzing ? "Finding the people in your video" : "Your video is generating"}</strong><p>{job.status === "pending" ? `${job.queue_position ? `Queue position ${job.queue_position} · ` : ""}Waiting ${waitingFor}` : job.status === "in_progress" ? `${analyzing ? "Analysis" : "Generation"} time ${generatingFor}` : `Queue request pending · ${waitingFor}`}</p><small>{analyzing ? "When the analysis finishes, you choose who to replace here before generation starts." : "Queue position is based on active Riborn jobs and may change as workers become available."}</small><div className="progress-track"><span /></div></div> : job?.status === "output_review" && job.moderation_reason ? <div className="empty-output failed-output"><Icon name="shield" size={25} /><strong>Video held for moderation</strong><p>{moderationMessage(job.moderation_reason)}</p><Link href="/history">View appeal options in History</Link></div> : job?.status === "failed" ? <div className="empty-output failed-output"><Icon name="warning" size={25} /><strong>Generation failed</strong><p>{job.submission_rejected ? "The render service could not start this request. Your credit was returned." : job.appeal_decision === "denied" ? "Appeal denied. Reserved credits were returned." : job.target_error || "Try again with the same or different media."}</p></div> : <div className="empty-output"><span className="play-mark"><Icon name="play" size={22} /></span><strong>Your creation appears here</strong><p>Add a source video and reference image, then generate.</p></div>}</div>
     {available && generatedIn && <div className="render-timing"><Icon name="check" size={14} /><span>Generated in {generatedIn}</span></div>}
     <div className="output-actions"><button disabled={!available || Boolean(busy)} onClick={() => available && void perform("Preparing download...", async () => { const result = await api<{ url: string }>(token!, "download", { id: job!.id }); window.location.assign(result.url); })}><Icon name="download" size={15} /> Download</button><button disabled={!available || !sourceUrl} onClick={() => void syncPlay()}><Icon name="compare" size={15} /> Sync compare</button></div>
     {available && sourceUrl && <div className="comparison-strip"><div><span>Source</span><video ref={sourceVideo} src={sourceUrl} muted playsInline controls preload="metadata" /></div><div><span>Output</span><small>Sync compare plays both from the start.</small></div></div>}
   </aside>;
+}
+
+function TargetSelection({ token, jobId, onConfirmed }: { token: string; jobId: string; onConfirmed: () => Promise<void> }) {
+  const [candidates, setCandidates] = useState<Candidate[] | null>(null);
+  const [failure, setFailure] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setFailure("");
+    void api<{ candidates: Candidate[] }>(token, "candidates", { id: jobId })
+      .then(result => { if (active) setCandidates(result.candidates); })
+      .catch(cause => { if (active) setFailure(errorText(cause)); });
+    // Picture links are signed for 10 minutes; renew them before they lapse.
+    const timer = window.setTimeout(() => setAttempt(value => value + 1), 9 * 60_000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [token, jobId, attempt]);
+  const reloaded = useRef(0);
+  if (failure && !candidates) return <div className="empty-output failed-output"><Icon name="warning" size={25} /><strong>Could not load the people in this video</strong><p>{failure}</p><button className="text-button" onClick={() => setAttempt(value => value + 1)}>Try again</button></div>;
+  if (!candidates) return <div className="processing-state"><span className="spinner" /><strong>Loading the people in your video</strong></div>;
+  return <CandidatePicker analysisId={jobId} candidates={candidates}
+    onImageError={() => { if (reloaded.current < 3) { reloaded.current += 1; setAttempt(value => value + 1); } }}
+    onConfirm={async (id, appearanceIds) => {
+      const result = await api<{ status?: string }>(token, "select-target", { id, appearanceIds });
+      if (result.status === "failed") throw new Error("Generation could not start. Your credits were returned.");
+      await onConfirmed();
+    }} />;
 }
 
 function RecentCreations({ jobs, token }: { jobs: Job[]; token?: string }) {
@@ -262,7 +291,7 @@ function RecentCreations({ jobs, token }: { jobs: Job[]; token?: string }) {
 }
 function CreationCard({ job, token }: { job: Job; token?: string }) {
   const playable = Boolean(job.status === "completed" && !job.revoked_at && !job.media_deleted_at && token);
-  return <article className="creation-card"><Link className="creation-thumb" href="/history" aria-label={`Open creation history from ${new Date(job.created_at).toLocaleDateString()}`}>{playable ? <ResultPlayer token={token!} jobId={job.id} compact /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={19} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span>{["pending", "submitting", "in_progress"].includes(job.status) && <div className="progress-track"><span /></div>}</div>}</Link><div className="creation-meta"><div><strong>{job.resolution} character swap</strong><small>{new Date(job.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</small></div><span className={`status-dot ${job.status}`} title={statusLabels[job.status]} /></div></article>;
+  return <article className="creation-card"><Link className="creation-thumb" href="/history" aria-label={`Open creation history from ${new Date(job.created_at).toLocaleDateString()}`}>{playable ? <ResultPlayer token={token!} jobId={job.id} compact /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={19} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span>{["pending", "submitting", "in_progress", "awaiting_selection"].includes(job.status) && <div className="progress-track"><span /></div>}</div>}</Link><div className="creation-meta"><div><strong>{job.resolution} character swap</strong><small>{new Date(job.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</small></div><span className={`status-dot ${job.status}`} title={statusLabels[job.status]} /></div></article>;
 }
 
 function HistoryPage({ dashboard, token, busy, onAuth, onPerform, onRefresh, onToast }: { dashboard: Dashboard | null; token?: string; busy: string; onAuth: () => void; onPerform: (label: string, task: () => Promise<void>) => Promise<void>; onRefresh: () => Promise<void>; onToast: (toast: Toast) => void }) {
@@ -318,7 +347,7 @@ function HistoryPage({ dashboard, token, busy, onAuth, onPerform, onRefresh, onT
         return <article key={job.id} className={`history-item${selected.has(job.id) ? " selected-history-item" : ""}`}>
           <input className="history-checkbox" type="checkbox" aria-label={`Select ${job.resolution} creation from ${new Date(job.created_at).toLocaleString()}`} checked={selected.has(job.id)} disabled={!canSelect || Boolean(busy)} onChange={() => toggle(job.id)} />
           <div className="history-preview">{job.status === "completed" && !job.revoked_at && !job.media_deleted_at ? <ResultPlayer token={token} jobId={job.id} /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={20} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span></div>}</div>
-          <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span><h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString()} · {job.duration_seconds} seconds</p>{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
+          <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span><h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString()} · {job.duration_seconds} seconds</p>{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "awaiting_selection" && <small><Link href="/studio">Choose who to replace in Create</Link></small>}{job.status === "failed" && job.target_error && <small>{job.target_error}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
           <div className="history-actions">{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
         </article>;
       })}</div>

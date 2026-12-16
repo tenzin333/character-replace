@@ -1,10 +1,10 @@
 import { randomInt, randomUUID } from "node:crypto";
 import {
   LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_OUTPUT_DURATION_SECONDS,
-  MIN_VIDEO_DURATION_SECONDS, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
+  MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
-import { providerRef } from "./runpod";
+import { MAX_CANDIDATES, parseCandidates, providerRef } from "./runpod";
 import { containsProfanity, PROFANITY_WARNING } from "./profanity";
 import { containsNsfwPromptTerms, NSFW_PROMPT_WARNING } from "./nsfw-prompt";
 import {
@@ -24,6 +24,13 @@ export async function dashboard(request: Request) {
       "status",
     );
   }
+  // An abandoned selection would hold credits forever; the settle trigger refunds them.
+  const expired = await database().query(
+    `UPDATE character_jobs SET status = 'failed', error = $2, updated_at = now()
+     WHERE owner_id = $1 AND status = 'awaiting_selection' AND updated_at < now() - $3::interval`,
+    [user.id, SELECTION_EXPIRED_ERROR, SELECTION_WINDOW],
+  );
+  if (expired.rowCount) settled = true;
   if (user.is_admin) {
     await database().query(
       `UPDATE character_jobs SET status = 'completed', updated_at = now()
@@ -45,10 +52,11 @@ export async function dashboard(request: Request) {
            AND (queued.created_at, queued.id) < (character_jobs.created_at, character_jobs.id)
        ) END AS queue_position,
        (status = 'failed' AND error IS NOT DISTINCT FROM $2::text) AS submission_rejected,
-       CASE WHEN status = 'failed' AND error = $3 THEN error END AS target_error,
+       CASE WHEN status = 'failed' AND error IN ($3, $4) THEN error END AS target_error,
+       (selected_appearances IS NOT NULL) AS selection_confirmed,
        moderation_reason, appealed_at, appeal_decision
      FROM character_jobs WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT 40`,
-    [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR],
+    [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR],
   );
   const credits = settled
     ? (await database().query("SELECT credits FROM beta_accounts WHERE id = $1", [user.id])).rows[0].credits
@@ -178,8 +186,87 @@ export async function submitJob(request: Request) {
   if (seed === null) return json({ id }, 202);
   const status = await dispatchRender(runpod, id, {
     video_path: intent.video_path, image_path: intent.image_path, role, resolution, duration_seconds: durationSeconds, seed,
+    phase: "analyze",
   });
   return json({ id, status }, 202);
+}
+
+const SELECTION_WINDOW = "24 hours";
+
+type SelectionRow = {
+  owner_id: string; video_path: string; image_path: string; role: string; resolution: VideoResolution;
+  duration_seconds: number; seed: number | string; candidates: unknown;
+};
+
+function candidateFolder(ownerId: string, jobId: string) {
+  return `${ownerId}/${jobId}`;
+}
+
+/** The people found in a job's analysis, with short-lived links to their crops. */
+export async function selectionCandidates(request: Request) {
+  const user = await account(request, { terms: true });
+  const jobId = reference((await body(request)).id);
+  const { rows: [row] } = await database().query<{ candidates: unknown }>(
+    `SELECT candidates FROM character_jobs
+     WHERE public_id = $1 AND owner_id = $2 AND status = 'awaiting_selection'`,
+    [jobId, user.id],
+  );
+  const candidates = row ? parseCandidates(row.candidates) : null;
+  if (!candidates) throw new ApiError(404, "This job is not waiting for a selection.");
+  const folder = candidateFolder(user.id, jobId);
+  const { data, error } = await storage().createSignedUrls(
+    candidates.map(candidate => `${folder}/candidates/${candidate.appearance_id}.jpg`), 600,
+  );
+  if (error || !data || data.length !== candidates.length || data.some(item => !item.signedUrl)) {
+    throw new ApiError(503, "The candidate pictures are unavailable. Try again shortly.");
+  }
+  return json({
+    candidates: candidates.map((candidate, index) => ({
+      appearanceId: candidate.appearance_id,
+      startSeconds: candidate.start_seconds,
+      endSeconds: candidate.end_seconds,
+      suggested: candidate.suggested,
+      thumbnailUrl: data[index].signedUrl,
+    })),
+  });
+}
+
+/** Confirm who to replace and start the render with exactly those appearances. */
+export async function confirmSelection(request: Request) {
+  const user = await account(request, { terms: true });
+  const data = await body(request);
+  const jobId = reference(data.id);
+  const ids = data.appearanceIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length > MAX_CANDIDATES
+      || !ids.every(id => Number.isSafeInteger(id) && id >= 0) || new Set(ids).size !== ids.length) {
+    throw new ApiError(400, "Choose at least one person to replace.");
+  }
+  const appearanceIds = [...ids as number[]].sort((left, right) => left - right);
+  const runpod = runpodConfig();
+  const job = await transaction(async (db) => {
+    const { rows: [row] } = await db.query<SelectionRow>(
+      `SELECT owner_id, video_path, image_path, role, resolution, duration_seconds, seed, candidates
+       FROM character_jobs WHERE public_id = $1 AND owner_id = $2 AND status = 'awaiting_selection' FOR UPDATE`,
+      [jobId, user.id],
+    );
+    if (!row) throw new ApiError(409, "This selection was already confirmed or has expired.");
+    const candidates = parseCandidates(row.candidates);
+    if (!candidates || appearanceIds.some(id => id >= candidates.length)) {
+      throw new ApiError(400, "The selection contains an unknown person.");
+    }
+    await db.query(
+      `UPDATE character_jobs SET status = 'submitting', provider_id = $3, selected_appearances = $4::int[],
+         started_at = NULL, updated_at = now()
+       WHERE public_id = $1 AND owner_id = $2 AND status = 'awaiting_selection'`,
+      [jobId, user.id, providerRef(runpod.endpointId), appearanceIds],
+    );
+    return row;
+  });
+  const status = await dispatchRender(runpod, jobId, {
+    video_path: job.video_path, image_path: job.image_path, role: job.role, resolution: job.resolution,
+    duration_seconds: job.duration_seconds, seed: Number(job.seed), phase: "render", appearance_ids: appearanceIds,
+  });
+  return json({ id: jobId, status }, 202);
 }
 
 export async function download(request: Request) {
@@ -215,11 +302,17 @@ export async function deleteMedia(request: Request) {
        error = CASE WHEN status = 'output_review' THEN 'Owner deleted video under review.' ELSE error END
      WHERE public_id = $1 AND owner_id = $2 AND (status IN ('completed', 'failed')
        OR (status = 'output_review' AND moderation_reason IS NOT NULL))
-     RETURNING video_path, image_path, media_deleted_at`, [jobId, user.id],
+     RETURNING video_path, image_path, media_deleted_at, candidates`, [jobId, user.id],
   );
   if (!row) throw new ApiError(404, "This job is unavailable or still in progress.");
   if (!row.media_deleted_at) {
-    const { error } = await storage().remove([row.video_path, row.image_path, `${user.id}/${jobId}/result.mp4`]);
+    const folder = candidateFolder(user.id, jobId);
+    const thumbnails = (parseCandidates(row.candidates) || [])
+      .map(candidate => `${folder}/candidates/${candidate.appearance_id}.jpg`);
+    const { error } = await storage().remove([
+      row.video_path, row.image_path, `${folder}/result.mp4`,
+      `${folder}/analysis.json`, `${folder}/tracks.npz`, ...thumbnails,
+    ]);
     if (error) throw new ApiError(503, "Downloads were disabled. Retry to finish deleting the files.");
     await database().query("UPDATE character_jobs SET media_deleted_at = now(), role = '', appeal_text = NULL WHERE public_id = $1 AND owner_id = $2",
       [jobId, user.id]);
@@ -291,7 +384,8 @@ export async function suspendAccount(request: Request) {
   if (!result.rowCount) throw new ApiError(404, "Account not found.");
   await database().query(
     `UPDATE character_jobs SET status = 'failed', result_path = NULL, error = 'Account suspended.', updated_at = now()
-     WHERE owner_id = $1 AND status IN ('input_review', 'pending', 'output_review') AND moderation_reason IS NULL`, [owner],
+     WHERE owner_id = $1 AND (status IN ('input_review', 'pending', 'awaiting_selection')
+       OR (status = 'output_review' AND moderation_reason IS NULL))`, [owner],
   );
   return json({ ok: true });
 }

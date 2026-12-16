@@ -15,7 +15,12 @@ from .render import (
     JobFailed, stage_inputs, submit_people_analysis, submit_render,
     wait_for_people_analysis, wait_for_result,
 )
-from .render_strategy import StrategySelectionFailed, select_render_strategy
+from .render_strategy import (
+    StrategySelectionFailed, confirmed_render_strategy, select_render_strategy,
+)
+from .target_selection import comfy_temp_directory, restore_selection, save_selection
+
+PHASES = {None, "analyze", "render"}
 
 
 def handler(job):
@@ -55,6 +60,15 @@ def handler(job):
         raise JobFailed("Choose a supported output resolution.")
     if type(duration_seconds) is not int or not 3 <= duration_seconds <= 300:
         raise JobFailed("Choose an output duration between 3 and 300 seconds.")
+    phase = inputs.get("phase")
+    if phase not in PHASES:
+        raise JobFailed("Unknown job phase.")
+    appearance_ids = inputs.get("appearance_ids")
+    if phase == "render" and (
+        not isinstance(appearance_ids, list) or not 1 <= len(appearance_ids) <= 60
+        or any(type(value) is not int for value in appearance_ids)
+    ):
+        raise JobFailed("Choose at least one person to replace.")
     # Both OpenJutsu role matchers use a 200 UTF-16 code-unit limit.
     role = " ".join(role.split())
     role = role.encode("utf-16-le")[:400].decode("utf-16-le", errors="ignore")
@@ -78,26 +92,45 @@ def handler(job):
             "duration_seconds": duration_seconds,
         }
         stage_inputs(media, root, render_inputs)
-        analysis_id = submit_people_analysis(client, root, render_inputs)
-        print("Submitted people analysis with provider ID:", analysis_id)
-        analysis = wait_for_people_analysis(client, analysis_id, 3)
-        try:
-            decision = select_render_strategy(analysis)
-        except StrategySelectionFailed as exc:
-            print("Render skipped:", public_id, "-", str(exc))
-            return {"failure_code": "target_unconfirmed"}
+        if phase == "render":
+            # The user already chose from a stored analysis: render exactly that selection.
+            analysis, restored = restore_selection(media, root, prefix, comfy_temp_directory())
+            try:
+                decision = confirmed_render_strategy(analysis, appearance_ids)
+            except StrategySelectionFailed as exc:
+                restored.unlink(missing_ok=True)
+                print("Render skipped:", public_id, "-", str(exc))
+                return {"failure_code": "target_unconfirmed"}
+        else:
+            analysis_id = submit_people_analysis(client, root, render_inputs)
+            print("Submitted people analysis with provider ID:", analysis_id)
+            analysis = wait_for_people_analysis(client, analysis_id, 3)
+            restored = None
+            try:
+                if phase == "analyze":
+                    candidates = save_selection(media, root, prefix, analysis, comfy_temp_directory())
+                    print("People analysis saved for review:", public_id, len(candidates), "candidates")
+                    return {"analysis_path": f"{prefix}/analysis.json", "candidates": candidates}
+                decision = select_render_strategy(analysis)
+            except StrategySelectionFailed as exc:
+                print("Render skipped:", public_id, "-", str(exc))
+                return {"failure_code": "target_unconfirmed"}
         render_inputs["strategy"] = {
             "mode": decision.mode,
             "tracks": decision.tracks,
             "labels": decision.labels,
         }
         print("Selected render mode:", decision.mode, "-", decision.reason)
-        provider_id = submit_render(client, root, render_inputs)
-        print("Submitted render with provider ID:", provider_id)
-        result = wait_for_result(
-            client, root, public_id, provider_id, 3,
-            expected_duration=duration_seconds,
-        )
+        try:
+            provider_id = submit_render(client, root, render_inputs)
+            print("Submitted render with provider ID:", provider_id)
+            result = wait_for_result(
+                client, root, public_id, provider_id, 3,
+                expected_duration=duration_seconds,
+            )
+        finally:
+            if restored is not None:
+                restored.unlink(missing_ok=True)
         verdict = screen_video(root / result)
         result_key = f"{prefix}/result.mp4"
         media.upload_video(result_key, root / result, overwrite=False)

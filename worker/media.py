@@ -38,12 +38,15 @@ class PrivateMedia:
                     stream.write(chunk)
 
     def upload_video(self, key, path, *, overwrite=True):
+        self.upload(key, path, "video/mp4", overwrite=overwrite)
+
+    def upload(self, key, path, content_type, *, overwrite=True):
         with path.open("rb") as stream:
             response = self.client.post(
                 f"object/{self.bucket}/{quote(key)}",
                 content=iter(lambda: stream.read(1024 * 1024), b""),
                 headers={
-                    "Content-Type": "video/mp4",
+                    "Content-Type": content_type,
                     "Content-Length": str(path.stat().st_size),
                     "x-upsert": "true" if overwrite else "false",
                 },
