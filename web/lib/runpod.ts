@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { TARGET_UNCONFIRMED_ERROR, type VideoResolution } from "./job-limits";
+import type { TargetHint } from "./people-groups";
 
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const refused = new Set([400, 401, 403, 404, 405, 409, 413, 415, 422, 429]);
@@ -13,11 +14,11 @@ export type RenderInput = {
   resolution: VideoResolution;
   duration_seconds: number;
   seed: number;
-  // analyze: find the people and wait for the owner's choice; render: replace the chosen appearances.
-  phase: "analyze" | "render";
-  appearance_ids?: number[];
+  // Per picked person, [seconds, x, y, width, height] where the browser saw them.
+  targets?: TargetHint[][];
 };
-export const MAX_CANDIDATES = 60;
+const MAX_CANDIDATES = 60;
+// Rows from the earlier choose-after-analysis flow still list their candidates for cleanup.
 export type Candidate = { appearance_id: number; start_seconds: number; end_seconds: number; suggested: boolean };
 export type Submission =
   | { kind: "accepted"; jobId: string }
@@ -25,8 +26,7 @@ export type Submission =
 export type RenderOutcome =
   | { status: "completed"; resultPath: string }
   | { status: "output_review"; resultPath: string; reason: "nsfw" | "scan_unavailable" }
-  | { status: "failed"; error: string }
-  | { status: "awaiting_selection"; candidates: Candidate[] };
+  | { status: "failed"; error: string };
 
 export type RenderLifecycleStatus = "pending" | "in_progress";
 
@@ -106,12 +106,6 @@ export function renderOutcome(payload: unknown, expectedPath: string): RenderOut
     if (output && typeof output === "object" && "failure_code" in output
         && output.failure_code === "target_unconfirmed") {
       return { status: "failed", error: TARGET_UNCONFIRMED_ERROR };
-    }
-    if (output && typeof output === "object" && "analysis_path" in output) {
-      const candidates = "candidates" in output ? parseCandidates(output.candidates) : null;
-      return output.analysis_path === expectedPath.replace(/result\.mp4$/, "analysis.json") && candidates
-        ? { status: "awaiting_selection", candidates }
-        : { status: "failed", error: "The people analysis returned no usable candidates." };
     }
     if (!output || typeof output !== "object" || !("result_path" in output) || output.result_path !== expectedPath) {
       return { status: "failed", error: "The renderer returned no usable output." };

@@ -4,7 +4,8 @@ import {
   MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
-import { MAX_CANDIDATES, parseCandidates, providerRef } from "./runpod";
+import { parseCandidates, providerRef } from "./runpod";
+import { parseTargets } from "./people-groups";
 import { containsProfanity, PROFANITY_WARNING } from "./profanity";
 import { containsNsfwPromptTerms, NSFW_PROMPT_WARNING } from "./nsfw-prompt";
 import {
@@ -53,7 +54,6 @@ export async function dashboard(request: Request) {
        ) END AS queue_position,
        (status = 'failed' AND error IS NOT DISTINCT FROM $2::text) AS submission_rejected,
        CASE WHEN status = 'failed' AND error IN ($3, $4) THEN error END AS target_error,
-       (selected_appearances IS NOT NULL) AS selection_confirmed,
        moderation_reason, appealed_at, appeal_decision
      FROM character_jobs WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT 40`,
     [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR],
@@ -123,10 +123,12 @@ async function checkUpload(path: string, allowed: Record<string, number>) {
 
 export async function submitJob(request: Request) {
   const user = await account(request, { terms: true });
-  const data = await body(request);
+  // People picked in the browser carry a few timestamped boxes each.
+  const data = await body(request, 32 * 1024);
   const id = reference(data.id);
   if (data.consent !== true) throw new ApiError(400, "Confirm your rights and permissions for these files.");
-  const role = typeof data.role === "string" ? data.role.trim() : "";
+  const picked = data.targets !== undefined && data.targets !== null;
+  const role = (typeof data.role === "string" ? data.role.trim() : "") || (picked ? DEFAULT_PICKED_ROLE : "");
   if (!role) throw new ApiError(400, "Describe who should be replaced.");
   if (!user.is_admin) {
     if (containsNsfwPromptTerms(role) && data.acknowledgeNsfwPrompt !== true) throw new ApiError(400, NSFW_PROMPT_WARNING);
@@ -141,6 +143,8 @@ export async function submitJob(request: Request) {
       || durationSeconds > MAX_OUTPUT_DURATION_SECONDS) {
     throw new ApiError(400, `Choose an output duration between ${MIN_VIDEO_DURATION_SECONDS} and ${MAX_OUTPUT_DURATION_SECONDS} seconds.`);
   }
+  const targets = picked ? parseTargets(data.targets, durationSeconds) : null;
+  if (picked && !targets) throw new ApiError(400, "The people you picked could not be read. Pick them again.");
   const creditCost = videoCreditCost(resolution, durationSeconds);
   if (role.length > MAX_CHARACTER_DIRECTION_LENGTH) {
     throw new ApiError(400, `Keep the description to ${MAX_CHARACTER_DIRECTION_LENGTH} characters.`);
@@ -172,9 +176,10 @@ export async function submitJob(request: Request) {
     }
     const renderSeed = randomInt(2 ** 32);
     const { rows: [job] } = await db.query(
-      `INSERT INTO character_jobs (status, video_path, image_path, role, resolution, duration_seconds, credit_cost, seed, owner_id, public_id, consent_at, provider_id)
-       VALUES ('submitting',$1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10) RETURNING id`,
-      [intent.video_path, intent.image_path, role, resolution, durationSeconds, creditCost, renderSeed, user.id, id, providerRef(runpod.endpointId)],
+      `INSERT INTO character_jobs (status, video_path, image_path, role, resolution, duration_seconds, credit_cost, seed, owner_id, public_id, consent_at, provider_id, target_hints)
+       VALUES ('submitting',$1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11::jsonb) RETURNING id`,
+      [intent.video_path, intent.image_path, role, resolution, durationSeconds, creditCost, renderSeed, user.id, id, providerRef(runpod.endpointId),
+        targets ? JSON.stringify(targets) : null],
     );
     await db.query("UPDATE beta_accounts SET credits = credits - $2 WHERE id = $1", [user.id, creditCost]);
     await db.query("INSERT INTO credit_events (reference, owner_id, delta, kind) VALUES ($1,$2,$3,'reserve')",
@@ -184,87 +189,17 @@ export async function submitJob(request: Request) {
   if (seed === null) return json({ id }, 202);
   const status = await dispatchRender(runpod, id, {
     video_path: intent.video_path, image_path: intent.image_path, role, resolution, duration_seconds: durationSeconds, seed,
-    phase: "analyze",
+    ...(targets ? { targets } : {}),
   });
   return json({ id, status }, 202);
 }
 
+const DEFAULT_PICKED_ROLE = "the selected person";
+// Jobs from the earlier choose-after-analysis flow wait at most this long before their credits return.
 const SELECTION_WINDOW = "24 hours";
-
-type SelectionRow = {
-  owner_id: string; video_path: string; image_path: string; role: string; resolution: VideoResolution;
-  duration_seconds: number; seed: number | string; candidates: unknown;
-};
 
 function candidateFolder(ownerId: string, jobId: string) {
   return `${ownerId}/${jobId}`;
-}
-
-/** The people found in a job's analysis, with short-lived links to their crops. */
-export async function selectionCandidates(request: Request) {
-  const user = await account(request, { terms: true });
-  const jobId = reference((await body(request)).id);
-  const { rows: [row] } = await database().query<{ candidates: unknown }>(
-    `SELECT candidates FROM character_jobs
-     WHERE public_id = $1 AND owner_id = $2 AND status = 'awaiting_selection'`,
-    [jobId, user.id],
-  );
-  const candidates = row ? parseCandidates(row.candidates) : null;
-  if (!candidates) throw new ApiError(404, "This job is not waiting for a selection.");
-  const folder = candidateFolder(user.id, jobId);
-  const { data, error } = await storage().createSignedUrls(
-    candidates.map(candidate => `${folder}/candidates/${candidate.appearance_id}.jpg`), 600,
-  );
-  if (error || !data || data.length !== candidates.length || data.some(item => !item.signedUrl)) {
-    throw new ApiError(503, "The candidate pictures are unavailable. Try again shortly.");
-  }
-  return json({
-    candidates: candidates.map((candidate, index) => ({
-      appearanceId: candidate.appearance_id,
-      startSeconds: candidate.start_seconds,
-      endSeconds: candidate.end_seconds,
-      suggested: candidate.suggested,
-      thumbnailUrl: data[index].signedUrl,
-    })),
-  });
-}
-
-/** Confirm who to replace and start the render with exactly those appearances. */
-export async function confirmSelection(request: Request) {
-  const user = await account(request, { terms: true });
-  const data = await body(request);
-  const jobId = reference(data.id);
-  const ids = data.appearanceIds;
-  if (!Array.isArray(ids) || !ids.length || ids.length > MAX_CANDIDATES
-      || !ids.every(id => Number.isSafeInteger(id) && id >= 0) || new Set(ids).size !== ids.length) {
-    throw new ApiError(400, "Choose at least one person to replace.");
-  }
-  const appearanceIds = [...ids as number[]].sort((left, right) => left - right);
-  const runpod = runpodConfig();
-  const job = await transaction(async (db) => {
-    const { rows: [row] } = await db.query<SelectionRow>(
-      `SELECT owner_id, video_path, image_path, role, resolution, duration_seconds, seed, candidates
-       FROM character_jobs WHERE public_id = $1 AND owner_id = $2 AND status = 'awaiting_selection' FOR UPDATE`,
-      [jobId, user.id],
-    );
-    if (!row) throw new ApiError(409, "This selection was already confirmed or has expired.");
-    const candidates = parseCandidates(row.candidates);
-    if (!candidates || appearanceIds.some(id => id >= candidates.length)) {
-      throw new ApiError(400, "The selection contains an unknown person.");
-    }
-    await db.query(
-      `UPDATE character_jobs SET status = 'submitting', provider_id = $3, selected_appearances = $4::int[],
-         started_at = NULL, updated_at = now()
-       WHERE public_id = $1 AND owner_id = $2 AND status = 'awaiting_selection'`,
-      [jobId, user.id, providerRef(runpod.endpointId), appearanceIds],
-    );
-    return row;
-  });
-  const status = await dispatchRender(runpod, jobId, {
-    video_path: job.video_path, image_path: job.image_path, role: job.role, resolution: job.resolution,
-    duration_seconds: job.duration_seconds, seed: Number(job.seed), phase: "render", appearance_ids: appearanceIds,
-  });
-  return json({ id: jobId, status }, 202);
 }
 
 export async function download(request: Request) {

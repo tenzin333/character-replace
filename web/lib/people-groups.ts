@@ -1,0 +1,115 @@
+// Groups per-frame person detections from the browser scan into distinct people,
+// and turns a chosen person into the compact hints the renderer matches against
+// its own tracks. Pure functions: the browser part lives in app/people-scan.ts.
+
+/** Normalized [x, y, width, height] within the video frame. */
+export type Box = [number, number, number, number];
+export type Sighting = { sample: number; t: number; box: Box; embedding: number[] };
+export type Person = { id: number; sightings: Sighting[] };
+/** One hint: [seconds, x, y, width, height], normalized to the frame. */
+export type TargetHint = [number, number, number, number, number];
+
+export const MAX_TARGETS = 10;
+export const MAX_HINTS_PER_TARGET = 12;
+// Two sightings in consecutive samples are the same person when their boxes overlap this much.
+const CONTINUITY_IOU = 0.3;
+// ...unless they look clearly different: at a cut, someone else can stand in the same place.
+const CONTINUITY_LOOK = 0.5;
+// Otherwise (after a cut or a gap) they are the same person when they look this alike.
+const SAME_LOOK = 0.8;
+const MIN_SIGHTINGS = 2;
+const LARGE_AREA = 0.05;
+const MAX_PEOPLE = 12;
+
+export function iou(left: Box, right: Box) {
+  const width = Math.min(left[0] + left[2], right[0] + right[2]) - Math.max(left[0], right[0]);
+  const height = Math.min(left[1] + left[3], right[1] + right[3]) - Math.max(left[1], right[1]);
+  if (width <= 0 || height <= 0) return 0;
+  const shared = width * height;
+  return shared / (left[2] * left[3] + right[2] * right[3] - shared);
+}
+
+function normalize(vector: number[]) {
+  const length = Math.hypot(...vector) || 1;
+  return vector.map(value => value / length);
+}
+
+function similarity(left: number[], right: number[]) {
+  let total = 0;
+  for (let index = 0; index < Math.min(left.length, right.length); index += 1) total += left[index] * right[index];
+  return total;
+}
+
+/** Assign each frame's sightings to people, in sample order. */
+export function groupSightings(frames: Sighting[][]): Person[] {
+  type Track = Person & { look: number[]; sum: number[]; last: Sighting };
+  const people: Track[] = [];
+  for (const sightings of frames) {
+    const pairs: { score: number; person: Track; sighting: Sighting }[] = [];
+    for (const sighting of sightings) {
+      for (const person of people) {
+        const overlap = person.last.sample === sighting.sample - 1 ? iou(person.last.box, sighting.box) : 0;
+        const alike = similarity(person.look, normalize(sighting.embedding));
+        if (overlap >= CONTINUITY_IOU && alike >= CONTINUITY_LOOK) pairs.push({ score: 1 + overlap, person, sighting });
+        else if (alike >= SAME_LOOK) pairs.push({ score: alike, person, sighting });
+      }
+    }
+    pairs.sort((left, right) => right.score - left.score);
+    const usedPeople = new Set<Track>();
+    const usedSightings = new Set<Sighting>();
+    for (const { person, sighting } of pairs) {
+      if (usedPeople.has(person) || usedSightings.has(sighting)) continue;
+      usedPeople.add(person);
+      usedSightings.add(sighting);
+      person.sightings.push(sighting);
+      person.last = sighting;
+      person.sum = person.sum.map((value, index) => value + (sighting.embedding[index] || 0));
+      person.look = normalize(person.sum);
+    }
+    for (const sighting of sightings) {
+      if (usedSightings.has(sighting)) continue;
+      people.push({ id: people.length, sightings: [sighting], last: sighting, sum: [...sighting.embedding], look: normalize(sighting.embedding) });
+    }
+  }
+  const kept = people
+    .filter(person => person.sightings.length >= MIN_SIGHTINGS
+      || person.sightings.some(({ box }) => box[2] * box[3] >= LARGE_AREA))
+    .sort((left, right) => presence(right) - presence(left))
+    .slice(0, MAX_PEOPLE)
+    .sort((left, right) => left.sightings[0].t - right.sightings[0].t);
+  return kept.map(({ id, sightings }) => ({ id, sightings }));
+}
+
+function presence(person: Person) {
+  return person.sightings.reduce((total, { box }) => total + box[2] * box[3], 0);
+}
+
+/** The sighting that makes the clearest picture: the largest one. */
+export function bestSighting(person: Person) {
+  return person.sightings.reduce((best, sighting) =>
+    sighting.box[2] * sighting.box[3] > best.box[2] * best.box[3] ? sighting : best);
+}
+
+/** Up to MAX_HINTS_PER_TARGET sightings spread evenly over the part of the video that is rendered. */
+export function targetHints(person: Person, durationSeconds: number): TargetHint[] {
+  const inside = person.sightings.filter(sighting => sighting.t <= durationSeconds);
+  const step = Math.max(1, inside.length / MAX_HINTS_PER_TARGET);
+  const picked: Sighting[] = [];
+  for (let position = 0; position < inside.length && picked.length < MAX_HINTS_PER_TARGET; position += step) {
+    picked.push(inside[Math.floor(position)]);
+  }
+  const round = (value: number) => Math.round(value * 1000) / 1000;
+  return picked.map(({ t, box }) => [round(t), ...box.map(round)] as TargetHint);
+}
+
+/** Server-side check of the hints a client sent; returns null when they are malformed. */
+export function parseTargets(value: unknown, durationSeconds: number): TargetHint[][] | null {
+  if (!Array.isArray(value) || !value.length || value.length > MAX_TARGETS) return null;
+  const valid = value.every(target => Array.isArray(target) && target.length >= 1 && target.length <= MAX_HINTS_PER_TARGET
+    && target.every(hint => Array.isArray(hint) && hint.length === 5
+      && hint.every(number => typeof number === "number" && Number.isFinite(number))
+      && hint[0] >= 0 && hint[0] <= durationSeconds
+      && hint[1] >= 0 && hint[2] >= 0 && hint[3] > 0 && hint[4] > 0
+      && hint[1] + hint[3] <= 1.001 && hint[2] + hint[4] <= 1.001));
+  return valid ? value as TargetHint[][] : null;
+}

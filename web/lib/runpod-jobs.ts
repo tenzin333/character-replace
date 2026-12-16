@@ -98,16 +98,6 @@ async function syncJob(job: ActiveJob, apiKey: string, callbackId?: string) {
   if (!outcome) return false;
   const marker = providerRef(provider.endpointId);
   const trackedProvider = providerRef(provider.endpointId, jobId);
-  if (outcome.status === "awaiting_selection") {
-    // Analysis finished: credits stay reserved while the owner chooses who to replace.
-    const result = await database().query(
-      `UPDATE character_jobs SET status = 'awaiting_selection', provider_id = $2, candidates = $4::jsonb,
-         updated_at = now()
-       WHERE public_id = $1 AND status IN ('submitting', 'pending', 'in_progress') AND provider_id IN ($2, $3)`,
-      [job.public_id, trackedProvider, marker, JSON.stringify(outcome.candidates)],
-    );
-    return Boolean(result.rowCount);
-  }
   const result = await database().query(
     `UPDATE character_jobs AS job
      SET status = CASE WHEN $2 = 'output_review' AND EXISTS (

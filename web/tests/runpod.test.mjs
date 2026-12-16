@@ -27,21 +27,6 @@ const settledRender = sql => sql.includes("moderation_reason = $7");
 
 async function query(sql, values) {
   queries.push({ sql, values });
-  if (sql.includes("SET status = 'awaiting_selection'")) {
-    const job = jobs.get(values[0]);
-    if (!job || !["submitting", "pending", "in_progress"].includes(job.status)) return { rowCount: 0 };
-    Object.assign(job, { status: "awaiting_selection", provider_id: values[1], candidates: JSON.parse(values[3]) });
-    return { rowCount: 1 };
-  }
-  if (sql.includes("status = 'awaiting_selection' FOR UPDATE")) {
-    const job = jobs.get(values[0]);
-    return { rows: job?.owner_id === values[1] && job.status === "awaiting_selection" ? [job] : [] };
-  }
-  if (sql.includes("selected_appearances = $4")) {
-    const job = jobs.get(values[0]);
-    Object.assign(job, { status: "submitting", provider_id: values[2], selected_appearances: values[3] });
-    return { rowCount: 1 };
-  }
   if (sql.includes("SET appeal_text =") || sql.includes("appeal_reviewer =")) {
     const job = jobs.get(values[0]);
     const submitting = sql.includes("SET appeal_text =");
@@ -128,7 +113,7 @@ mock.module(new URL("server.ts", libUrl).href, {
     VIDEO_TYPES: { mp4: 100 },
   },
 });
-const { confirmSelection, download, playback, prepareUpload, reviewJob, submitJob } = await import("../lib/jobs.ts");
+const { download, playback, prepareUpload, reviewJob, submitJob } = await import("../lib/jobs.ts");
 const { runpodWebhook, syncAccountRenders } = await import("../lib/runpod-jobs.ts");
 const { renderOutcome } = await import("../lib/runpod.ts");
 const { reviewAppeal, submitAppeal } = await import("../lib/moderation.ts");
@@ -170,7 +155,6 @@ test("submits a new job directly and does not resubmit a duplicate request", asy
       video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`,
       role: "A traveler", resolution: "768p", duration_seconds: 6,
       seed: queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[6],
-      phase: "analyze",
     });
     assert.equal(new URL(payload.webhook).searchParams.get("job"), publicId);
     return Response.json({ id: "render-123", status: "IN_QUEUE" });
@@ -480,82 +464,65 @@ test("the old approval action cannot dispatch", async t => {
   assert.equal(fetch.mock.callCount(), 0);
 });
 
-const candidates = [
-  { appearance_id: 0, start_seconds: 0, end_seconds: 2.5, suggested: true },
-  { appearance_id: 1, start_seconds: 3, end_seconds: 6, suggested: false },
-];
+const { groupSightings, parseTargets, targetHints } = await import("../lib/people-groups.ts");
+const left = [0.1, 0.16, 0.2, 0.78];
+const right = [0.6, 0.16, 0.2, 0.78];
 
-test("a finished analysis waits for the owner's choice without settling credits", async t => {
+test("picked people are stored with the job and sent to the renderer", async t => {
   startTest(t);
-  t.mock.method(globalThis, "fetch", async (url, options) => {
-    if (options.method === "POST") return Response.json({ id: "analysis-123", status: "IN_QUEUE" });
-    return Response.json({ status: "COMPLETED", output: { analysis_path: `${prefix}/analysis.json`, candidates } });
-  });
-  await submitJob(submitRequest());
-  assert.equal(await syncAccountRenders(ownerId), true);
-  const job = jobs.get(publicId);
-  assert.equal(job.status, "awaiting_selection");
-  assert.deepEqual(job.candidates, candidates);
-  assert.equal(credits, 2, "Reserved credits stay held while the owner chooses.");
-  assert.equal(queries.some(q => settledRender(q.sql)), false);
-});
-
-test("an analysis result is accepted only for its own job folder and well-formed candidates", () => {
-  const expected = `${prefix}/result.mp4`;
-  const completed = output => renderOutcome({ status: "COMPLETED", output }, expected);
-  assert.deepEqual(completed({ analysis_path: `${prefix}/analysis.json`, candidates }),
-    { status: "awaiting_selection", candidates });
-  for (const output of [
-    { analysis_path: `${ownerId}/${secondId}/analysis.json`, candidates },
-    { analysis_path: `${prefix}/analysis.json`, candidates: [] },
-    { analysis_path: `${prefix}/analysis.json`, candidates: [candidates[0], { ...candidates[1], appearance_id: 0 }] },
-    { analysis_path: `${prefix}/analysis.json`, candidates: [{ ...candidates[0], end_seconds: -1 }] },
-  ]) assert.equal(completed(output).status, "failed");
-});
-
-function selectRequest(appearanceIds, id = publicId) {
-  return new Request("https://studio.example/api/select-target", {
-    method: "POST", body: JSON.stringify({ id, appearanceIds }),
-  });
-}
-
-function awaitingJob() {
-  jobs.set(publicId, {
-    public_id: publicId, owner_id: ownerId, status: "awaiting_selection", provider_id: "runpod:test-endpoint:analysis-123",
-    video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`, role: "A traveler",
-    resolution: "768p", duration_seconds: 6, seed: "77", candidates, updated_at: new Date(),
-  });
-}
-
-test("confirming a selection renders exactly the chosen appearances once", async t => {
-  startTest(t);
-  awaitingJob();
+  const targets = [[[0.5, ...left], [2, ...left]], [[4, ...right]]];
   const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
-    assert.equal(url, "https://api.runpod.ai/v2/test-endpoint/run");
-    assert.deepEqual(JSON.parse(options.body).input, {
-      video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`, role: "A traveler",
-      resolution: "768p", duration_seconds: 6, seed: 77, phase: "render", appearance_ids: [0, 1],
-    });
-    return Response.json({ id: "render-456", status: "IN_QUEUE" });
+    const { input } = JSON.parse(options.body);
+    assert.deepEqual(input.targets, targets);
+    assert.equal(input.role, "the selected person", "A description is optional once people are picked.");
+    assert.equal("phase" in input, false);
+    return Response.json({ id: "render-123", status: "IN_QUEUE" });
   });
-  const response = await confirmSelection(selectRequest([1, 0]));
+  const response = await submitJob(submitRequest(publicId, { role: "", targets }));
   assert.equal(response.status, 202);
-  assert.deepEqual(await response.json(), { id: publicId, status: "pending" });
-  assert.deepEqual(jobs.get(publicId).selected_appearances, [0, 1]);
-  assert.equal(jobs.get(publicId).provider_id, "runpod:test-endpoint:render-456");
-  await assert.rejects(confirmSelection(selectRequest([0])), { status: 409 });
+  const insert = queries.find(q => q.sql.includes("INSERT INTO character_jobs"));
+  assert.deepEqual(JSON.parse(insert.values[10]), targets);
   assert.equal(fetch.mock.callCount(), 1);
 });
 
-test("an invalid or foreign selection never dispatches a render", async t => {
+test("malformed picks are rejected before credits are reserved", async t => {
   startTest(t);
-  awaitingJob();
   const fetch = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected provider request"); });
-  for (const ids of [[], [2], [-1], [0, 0], [0.5], ["0"], null]) {
-    await assert.rejects(confirmSelection(selectRequest(ids)), { status: 400 }, JSON.stringify(ids));
+  for (const targets of [[], [[]], [[[7, ...left]]], [[[1, 0.9, 0, 0.5, 0.5]]], [[[1, 0, 0, 0, 0.5]]], [[["1", ...left]]], "left"]) {
+    await assert.rejects(submitJob(submitRequest(publicId, { targets })), { status: 400 }, JSON.stringify(targets));
   }
-  jobs.get(publicId).owner_id = secondId;
-  await assert.rejects(confirmSelection(selectRequest([0])), { status: 409 });
-  assert.equal(jobs.get(publicId).status, "awaiting_selection");
+  await assert.rejects(submitJob(submitRequest(publicId, { role: "" })), { status: 400 });
+  assert.equal(credits, 4);
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+const look = (...values) => values;
+function sighting(sample, box, embedding) {
+  return { sample, t: sample * 0.5, box, embedding };
+}
+
+test("the browser scan follows people within a shot and finds them again after a cut", () => {
+  const red = look(1, 0, 0);
+  const blue = look(0, 1, 0);
+  const people = groupSightings([
+    [sighting(0, [0.1, 0.1, 0.2, 0.7], red), sighting(0, [0.6, 0.1, 0.2, 0.7], blue)],
+    // Moving a little: matched by overlap even though the look drifts.
+    [sighting(1, [0.12, 0.1, 0.2, 0.7], look(0.6, 0.4, 0.7)), sighting(1, [0.58, 0.1, 0.2, 0.7], blue)],
+    // A cut: positions swap, looks decide.
+    [sighting(2, [0.6, 0.2, 0.2, 0.6], red), sighting(2, [0.1, 0.2, 0.2, 0.6], blue)],
+    // A brief, small stranger is dropped.
+    [sighting(3, [0.45, 0.45, 0.05, 0.1], look(0, 0, 1))],
+  ]);
+  assert.equal(people.length, 2);
+  assert.deepEqual(people.map(person => person.sightings.map(({ box }) => box[0])), [[0.1, 0.12, 0.6], [0.6, 0.58, 0.1]]);
+});
+
+test("hints cover only the rendered part, are capped, and pass the server check", () => {
+  const person = { id: 0, sightings: Array.from({ length: 40 }, (_, index) => sighting(index, [0.1, 0.1, 0.2, 0.7], [1])) };
+  const hints = targetHints(person, 6);
+  assert.equal(hints.length, 12);
+  assert.ok(hints.every(([t]) => t <= 6));
+  assert.deepEqual(parseTargets([hints], 6), [hints]);
+  assert.equal(parseTargets([hints], 5), null);
+  assert.equal(parseTargets(Array(11).fill(hints), 6), null);
 });

@@ -1,82 +1,76 @@
 "use client";
 
-import { useState } from "react";
-
-export type Candidate = {
-  appearanceId: number;
-  startSeconds: number;
-  endSeconds: number;
-  /** The analysis matched this appearance to the description; it starts selected. */
-  suggested: boolean;
-  thumbnailUrl: string;
-};
+import { useEffect, useState } from "react";
+import { targetHints, type TargetHint } from "../lib/people-groups";
+import { scanPeople, type FoundPerson } from "./people-scan";
 
 type Props = {
-  analysisId: string;
-  candidates: readonly Candidate[];
-  onConfirm: (analysisId: string, appearanceIds: number[]) => Promise<void>;
-  onImageError?: () => void;
+  video: File | null;
+  /** Only people seen in the part of the video that will be rendered are listed. */
+  durationSeconds: number;
+  disabled: boolean;
+  /** The chosen people's hints, or null when nobody is chosen or the scan is unavailable. */
+  onChange: (targets: TargetHint[][] | null) => void;
 };
 
-export function CandidatePicker(props: Props) {
-  return <Selection key={props.analysisId} {...props} />;
-}
+type Scan =
+  | { state: "idle" }
+  | { state: "scanning"; progress: number }
+  | { state: "done"; people: FoundPerson[] }
+  | { state: "failed"; message: string };
 
 function timecode(value: number) {
   const seconds = Math.floor(value);
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-function Selection({ analysisId, candidates, onConfirm, onImageError }: Props) {
-  const [selected, setSelected] = useState<number[]>(
-    () => candidates.filter(candidate => candidate.suggested).map(candidate => candidate.appearanceId),
-  );
-  const [previewId, setPreviewId] = useState<number>();
-  const [phase, setPhase] = useState<"selecting" | "sending" | "confirmed">("selecting");
-  const [error, setError] = useState("");
-  const ordered = [...candidates].sort((left, right) => left.startSeconds - right.startSeconds || left.appearanceId - right.appearanceId);
-  const preview = candidates.find(candidate => candidate.appearanceId === previewId);
-  const locked = phase !== "selecting";
+export function PeoplePicker({ video, durationSeconds, disabled, onChange }: Props) {
+  const [scan, setScan] = useState<Scan>({ state: "idle" });
+  const [selected, setSelected] = useState<number[]>([]);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    setSelected([]);
+    if (!video) { setScan({ state: "idle" }); return; }
+    const controller = new AbortController();
+    setScan({ state: "scanning", progress: 0 });
+    scanPeople(video, progress => setScan({ state: "scanning", progress }), controller.signal)
+      .then(people => setScan({ state: "done", people }))
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        setScan({ state: "failed", message: error instanceof Error ? error.message : "People detection is unavailable." });
+      });
+    return () => controller.abort();
+  }, [video, attempt]);
+
+  const people = scan.state === "done" ? scan.people.filter(person => person.firstSeconds <= durationSeconds) : [];
+  const chosen = people.filter(person => selected.includes(person.id));
+  const hints = chosen.map(person => targetHints(person, durationSeconds)).filter(target => target.length);
+  const key = JSON.stringify(hints);
+  // Report only when the chosen hints actually change.
+  useEffect(() => { onChange(hints.length ? hints : null); }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function toggle(id: number) {
-    setError("");
-    setPreviewId(id);
-    setSelected(previous => previous.includes(id)
-      ? previous.filter(value => value !== id) : [...previous, id]);
+    setSelected(previous => previous.includes(id) ? previous.filter(value => value !== id) : [...previous, id]);
   }
 
-  async function confirm() {
-    if (locked || !selected.length) return;
-    setPhase("sending");
-    setError("");
-    try {
-      await onConfirm(analysisId, selected);
-      setPhase("confirmed");
-    } catch (cause) {
-      setPhase("selecting");
-      setError(cause instanceof Error ? cause.message : "Could not confirm your selection. Try again.");
-    }
+  if (!video) return <p className="people-status">Add a source video to see the people in it.</p>;
+  if (scan.state === "scanning" || scan.state === "idle") {
+    return <div className="people-status" role="status">
+      <span>Finding people on this device… {Math.round((scan.state === "scanning" ? scan.progress : 0) * 100)}%</span>
+      <div className="progress-track determinate"><span style={{ width: `${Math.round((scan.state === "scanning" ? scan.progress : 0) * 100)}%` }} /></div>
+    </div>;
   }
-
-  return <section className="candidate-picker" aria-label="Target selection">
-    <h2>Who should be replaced?</h2>
-    {candidates.length ? <>
-      <p>Select every appearance of the person to replace, then confirm once. Unselected people stay as they are.</p>
-      <div className="candidate-grid">
-        {ordered.map(({ appearanceId, startSeconds, endSeconds, suggested, thumbnailUrl }, index) =>
-          <label key={appearanceId} onMouseEnter={() => setPreviewId(appearanceId)}>
-            <img src={thumbnailUrl} alt={`Person ${index + 1}, on screen from ${timecode(startSeconds)} to ${timecode(endSeconds)}`} loading="lazy" onError={onImageError} />
-            <span><input type="checkbox" checked={selected.includes(appearanceId)}
-              disabled={locked} onChange={() => toggle(appearanceId)} onFocus={() => setPreviewId(appearanceId)} />
-              {timecode(startSeconds)}–{timecode(endSeconds)}{suggested && <small className="candidate-match">Matches description</small>}</span>
-          </label>)}
-      </div>
-      {preview && <img className="candidate-preview" src={preview.thumbnailUrl} alt="Larger preview of the last inspected person" />}
-      {error && <p className="error" role="alert">{error}</p>}
-      <button type="button" className="primary" disabled={locked || !selected.length} onClick={confirm}>
-        {phase === "confirmed" ? "Selection confirmed" : phase === "sending" ? "Confirming…"
-          : selected.length ? `Replace ${selected.length} selected ${selected.length === 1 ? "appearance" : "appearances"}` : "Select someone to replace"}
-      </button>
-    </> : <p role="status">No selectable people were found in this section.</p>}
-  </section>;
+  if (scan.state === "failed") {
+    return <p className="people-status" role="status">{scan.message} Describe the person below instead. <button type="button" className="text-button" onClick={() => setAttempt(value => value + 1)}>Try again</button></p>;
+  }
+  if (!people.length) return <p className="people-status" role="status">No people were found in the selected part of the video. Describe the person below instead.</p>;
+  return <div className="candidate-grid" role="group" aria-label="People found in the video">
+    {people.map((person, index) =>
+      <label key={person.id}>
+        <img src={person.thumbnail} alt={`Person ${index + 1}, first seen at ${timecode(person.firstSeconds)}`} />
+        <span><input type="checkbox" checked={selected.includes(person.id)} disabled={disabled} onChange={() => toggle(person.id)} />
+          Person {index + 1} · {timecode(person.firstSeconds)}–{timecode(Math.min(person.lastSeconds, durationSeconds))}</span>
+      </label>)}
+  </div>;
 }
