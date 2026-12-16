@@ -1,9 +1,29 @@
 import unittest
 
-from worker.render_strategy import StrategySelectionFailed, select_render_strategy
+from worker.render_strategy import (
+    StrategySelectionFailed, confirmed_render_strategy, select_render_strategy, selection_candidates,
+)
 
 
 class RenderStrategyTests(unittest.TestCase):
+    def test_confirmed_selection_can_pick_an_unmatched_later_appearance(self):
+        analysis = {
+            "frames": 60, "tracks": "h3_montage_people_1_.npz",
+            "people": [
+                {"track": 3, "start": start, "end": end, "on": [[start, end]],
+                 "role": pick, "pick": pick, "area": .25, "image": image}
+                for start, end, pick, image in [
+                    (0, 30, 1, "a.jpg"), (30, 60, 0, "b.jpg"),
+                ]
+            ],
+        }
+        self.assertEqual([p["image"] for p in selection_candidates(analysis)], ["a.jpg", "b.jpg"])
+        strategy = confirmed_render_strategy(analysis, [1])
+        self.assertEqual(strategy.labels, ({"track": 3, "start": 30, "end": 60, "role": 1},))
+        for invalid in ([], [-1], [2], [True]):
+            with self.subTest(invalid=invalid), self.assertRaises(StrategySelectionFailed):
+                confirmed_render_strategy(analysis, invalid)
+
     def test_single_meaningful_person_uses_simple_mode(self):
         decision = select_render_strategy({
             "frames": 144,

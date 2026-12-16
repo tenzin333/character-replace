@@ -78,6 +78,42 @@ def select_render_strategy(analysis):
     )
 
 
+def selection_candidates(analysis):
+    """Return selectable track records from one analysis, including non-role matches."""
+    candidates = []
+    seen = set()
+    for person in _validated_people(analysis):
+        appearance = (person["track"], person["start"], person["end"])
+        if appearance in seen:
+            raise StrategySelectionFailed("OpenJutsu returned duplicate appearances.")
+        seen.add(appearance)
+        if person["on"]:
+            candidates.append(person)
+    return candidates
+
+
+def confirmed_render_strategy(analysis, selected_ids):
+    """Build montage labels for a selection bound by the caller to this analysis."""
+    candidates = selection_candidates(analysis)
+    if (
+        not isinstance(selected_ids, (list, tuple)) or not selected_ids
+        or any(type(track) is not int for track in selected_ids)
+    ):
+        raise StrategySelectionFailed("Choose at least one valid candidate.")
+    selected = set(selected_ids)
+    if any(index < 0 or index >= len(candidates) for index in selected):
+        raise StrategySelectionFailed("The selection contains an unknown appearance.")
+    tracks = analysis.get("tracks")
+    if not isinstance(tracks, str) or not re.fullmatch(r"h3_montage_people_\d+_\.npz", tracks):
+        raise StrategySelectionFailed("OpenJutsu did not provide reusable target tracks.")
+    labels = tuple(
+        {"track": person["track"], "start": start, "end": end, "role": 1}
+        for index, person in enumerate(candidates) if index in selected
+        for start, end in person["on"]
+    )
+    return RenderStrategy("montage", "user-confirmed target tracks", tracks, labels)
+
+
 def _validated_people(analysis):
     frames = analysis.get("frames")
     people = analysis.get("people")
