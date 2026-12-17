@@ -1,10 +1,9 @@
 #!/bin/sh
 set -eu
 
-export COMFY_MODELS_DIR=/tmp/character-replace-models
+# The bootstrap copies only the model files the worker uses from the network volume to local disk.
+export COMFY_MODELS_DIR="${COMFY_MODELS_DIR:-/opt/character-replace-models}"
+export MODEL_VOLUME_DIR="${MODEL_VOLUME_DIR:-/runpod-volume/models}"
 mkdir -p "$COMFY_MODELS_DIR"
-echo "Staging model weights on local disk"
-cp -R /runpod-volume/models/. "$COMFY_MODELS_DIR"/
-echo "Model staging complete"
 
 exec /opt/comfy-venv/bin/python -u /app/scripts/runpod_bootstrap.py "$@"

@@ -149,6 +149,12 @@ form { display: grid; gap: .85rem; min-width: 0; }
 .trim-track input[type="range"]::-webkit-slider-thumb { width: 1rem; height: 1rem; margin-top: -.34rem; border: 2px solid #e7ddff; border-radius: 50%; background: var(--accent-strong); box-shadow: 0 0 0 3px #8b5cf62b; appearance: none; }
 .trim-track input[type="range"]::-moz-range-track { height: .35rem; background: transparent; }
 .trim-track input[type="range"]::-moz-range-thumb { width: .85rem; height: .85rem; border: 2px solid #e7ddff; border-radius: 50%; background: var(--accent-strong); box-shadow: 0 0 0 3px #8b5cf62b; }
+/* Point A and point B: two range inputs on one track, each grabbable only by its handle. */
+.trim-track.range-pair { height: 1.2rem; }
+.trim-track.range-pair::before { background: linear-gradient(to right, #33333c 0 var(--start-percent), var(--accent-strong) var(--start-percent) var(--end-percent), #33333c var(--end-percent) 100%); }
+.trim-track.range-pair input[type="range"] { position: absolute; inset: 0; pointer-events: none; }
+.trim-track.range-pair input[type="range"]::-webkit-slider-thumb { pointer-events: auto; }
+.trim-track.range-pair input[type="range"]::-moz-range-thumb { pointer-events: auto; }
 .trim-scale { color: #777782; font-size: .6rem; }
 .clip-trimmer > small { margin-top: .3rem; color: #858590; font-size: .62rem; }
 

@@ -13,6 +13,8 @@ export type RenderInput = {
   role: string;
   resolution: VideoResolution;
   duration_seconds: number;
+  // Point A of the part to render; the targets' times count from it.
+  start_seconds: number;
   seed: number;
   // Per picked person, [seconds, x, y, width, height] where the browser saw them.
   targets?: TargetHint[][];

@@ -9,12 +9,63 @@ For Vercel, follow the [web deployment guide](VERCEL_DEPLOYMENT.md).
 
 ## Provision the beta
 
-For target selection, apply migration `012_target_selection.sql`, deploy a
-freshly built Runpod worker, then deploy the web app. The worker saves each
-job's people analysis, person pictures and tracks next to its private inputs,
-and restores the tracks into ComfyUI's temp folder for the render, so the
-render may run on a different worker than the analysis. Requests from an older
-web app carry no phase and keep the automatic single-pass render.
+For picking people before Generate, apply migrations `012_target_selection.sql`
+and `013_target_hints.sql`, deploy a freshly built Runpod worker (it now needs
+NumPy), then deploy the web app. The Studio finds people on the user's device
+with MediaPipe, loading its runtime from jsDelivr and its models from Google
+Cloud Storage; a strict Content-Security-Policy must allow both. For each picked
+person it sends a few timestamped boxes; the worker keeps the tracked
+appearances whose masks fall inside them. Jobs left waiting for a choice by the
+earlier choose-after-analysis flow are closed after 24 hours and refunded.
+
+Long videos need a freshly built worker image: the build patches ComfyUI's SAM 3
+tracker and the H3 Track Crops node so tracking no longer holds every person's
+masks two or three times over at once (the build stops if either upstream file
+changed, rather than ship unpatched). Every job now logs the container's memory
+use every 15 seconds and how many tracks the people analysis kept, so an
+out-of-memory stop shows the step it happened in. When the browser saw the one
+picked person and nobody else, the worker skips its people analysis and renders
+in single-person mode; set `ANALYZE_SOLE_PERSON=1` on the endpoint to always run
+it. Deploy the worker before the web app.
+
+ComfyUI holds every source frame in memory as 32-bit floats, so a 140-second
+1080p upload alone fills about 84 GB. Before the people analysis, the worker
+makes a smaller copy of any source whose short edge is above 720 px or the
+chosen output resolution, whichever is larger. Tracking already works at
+1008 px and the render at the output resolution, so the result looks the
+same. The analysis and the render use the same copy, and the render still
+runs as one continuous pass of 15-second clips, so the replaced person stays
+consistent across the whole video. At startup the worker copies only the
+model files it uses from `MODEL_VOLUME_DIR` (default `/runpod-volume/models`)
+to `COMFY_MODELS_DIR` (default `/opt/character-replace-models`, on the
+container disk), drops those copies from the page cache, and refuses to stage
+into a tmpfs folder. It copies 256 MB chunks over `MODEL_STAGE_STREAMS`
+parallel reads (default 16), because one read stream from the volume runs at
+about 80 MB/s, and logs the overall speed when done. Each memory line also
+splits use into processes, file cache (which the kernel frees under pressure)
+and in-memory files.
+
+Users pick the part to swap with two handles, point A and point B, under the
+video preview: at most 30 seconds (shorter at the very end of a video) of a
+source of up to 5 minutes. Only that part is scanned for people in the
+browser, cut out by the worker (frame-exact, with its audio, in the same
+ffmpeg pass that reduces a large source) and sent to OpenJutsu, so the
+picked people's times count from A. Apply migration `014_clip_start.sql`,
+deploy the worker, then the web app: an older worker ignores the start and
+would render from the beginning of the video.
+
+The build also patches the video loader, the frame scaler, the tracker and
+H3 Montage Tracks so the video's frames, its scaled copies and the people
+masks live in files on the container disk instead of in RAM. ComfyUI reads in
+only the frames it is working on, so a long video no longer runs out of
+memory; the values are exactly the same. The folder is
+`CHARACTER_REPLACE_SPILL_DIR` (default `/opt/character-replace-spill`; set it
+to an empty value to turn this off). The files are deleted automatically when
+ComfyUI no longer needs them. Give the endpoint enough **container disk**:
+the models take about 51 GB and a 30-second 720p part about 25 GB more, so
+use at least 100 GB. When the disk is too small, the worker logs it and keeps
+that video in memory as before. A job's log shows lines like
+`character-replace: 37.0 GB of video frames kept on disk`.
 
 For video moderation, apply migration `011_content_moderation.sql`, deploy the
 web app, then deploy a freshly built Runpod worker. During rollout, a result

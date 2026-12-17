@@ -1,30 +1,29 @@
-"""Persist one people analysis so a user can choose the target before rendering.
+"""Match the people a user picked in the browser to OpenJutsu's tracked appearances.
 
-OpenJutsu runs inside the Serverless worker and keeps the montage tracks in
-ComfyUI's temp folder, which is gone once the worker scales down. The analysis
-phase copies the tracks, the candidate crops and the analysis into private
-storage; the render phase restores them on whichever worker picks it up.
+The Studio scans the video on the user's device and sends, per picked person, a
+few sightings: [seconds, x, y, width, height] normalized to the frame. People
+analysis then tracks everyone on the GPU and saves the masks in ComfyUI's temp
+folder on this worker. An appearance belongs to a picked person when its mask
+lies mostly inside that person's boxes at the moments both were seen.
 """
 
-import base64
-import binascii
-import json
+import math
 import os
-import re
-import secrets
+import zipfile
 from pathlib import Path
 
-import httpx
+import numpy as np
 
-from .render import MAX_ANALYSIS_BYTES, JobFailed
-from .render_strategy import StrategySelectionFailed, selection_candidates
+from .render import JobFailed
+from .render_strategy import StrategySelectionFailed, confirmed_render_strategy, selection_candidates
 
 FRAMES_PER_SECOND = 24
-MAX_CANDIDATES = 60
-MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024
-MAX_TRACKS_BYTES = 200 * 1024 * 1024
-TRACKS_FILE = re.compile(r"h3_montage_people_\d+_\.npz")
-JPEG_DATA_URL = "data:image/jpeg;base64,"
+MAX_TARGETS = 10
+MAX_HINTS_PER_TARGET = 12
+# Share of an appearance's mask that must fall inside the picked box to count as the same person.
+MIN_INSIDE = 0.5
+# Detector boxes are tight; allow for the mask's hair, hands and feet around them.
+BOX_PADDING = 0.1
 
 
 def comfy_temp_directory():
@@ -34,99 +33,127 @@ def comfy_temp_directory():
     return Path(os.environ["COMFYUI_DIR"]) / "temp"
 
 
-def analysis_key(prefix):
-    return f"{prefix}/analysis.json"
+def parse_targets(value, duration_seconds):
+    """Validate the hints from the web app; None when no one was picked."""
+    if value is None:
+        return None
+    invalid = JobFailed("The picked people are invalid. Pick them again.")
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_TARGETS:
+        raise invalid
+    for target in value:
+        if not isinstance(target, list) or not 1 <= len(target) <= MAX_HINTS_PER_TARGET:
+            raise invalid
+        for hint in target:
+            if (
+                not isinstance(hint, list) or len(hint) != 5
+                or any(type(number) not in (int, float) or not math.isfinite(number) for number in hint)
+            ):
+                raise invalid
+            t, x, y, width, height = hint
+            if (
+                not 0 <= t <= duration_seconds or x < 0 or y < 0 or width <= 0 or height <= 0
+                or x + width > 1.001 or y + height > 1.001
+            ):
+                raise invalid
+    return value
 
 
-def tracks_key(prefix):
-    return f"{prefix}/tracks.npz"
-
-
-def thumbnail_key(prefix, appearance_id):
-    return f"{prefix}/candidates/{appearance_id}.jpg"
-
-
-def _thumbnail(person):
-    image = person.get("image")
-    if not isinstance(image, str) or not image.startswith(JPEG_DATA_URL):
-        raise StrategySelectionFailed("OpenJutsu returned no picture for a detected person.")
-    try:
-        data = base64.b64decode(image[len(JPEG_DATA_URL):], validate=True)
-    except (binascii.Error, ValueError):
-        raise StrategySelectionFailed("OpenJutsu returned an unreadable person picture.") from None
-    if not data.startswith(b"\xff\xd8\xff") or len(data) > MAX_THUMBNAIL_BYTES:
-        raise StrategySelectionFailed("OpenJutsu returned an unreadable person picture.")
-    return data
-
-
-def save_selection(media, root, prefix, analysis, temp_dir):
-    """Store what the user needs to choose a target and return the candidate list."""
-    candidates = selection_candidates(analysis)
-    if not candidates:
-        raise StrategySelectionFailed("Nobody large or long enough to replace was found in this section.")
-    if len(candidates) > MAX_CANDIDATES:
-        raise StrategySelectionFailed("Too many different people were detected in this section.")
+def _tracks_path(analysis, temp_dir):
     tracks = analysis.get("tracks")
-    if not isinstance(tracks, str) or not TRACKS_FILE.fullmatch(tracks):
-        raise StrategySelectionFailed("OpenJutsu did not provide reusable target tracks.")
-    source = (temp_dir / tracks).resolve()
-    if source.parent != temp_dir.resolve() or not source.is_file():
+    temp_dir = temp_dir.resolve()
+    path = (temp_dir / tracks).resolve() if isinstance(tracks, str) else None
+    if path is None or path.parent != temp_dir or not path.is_file():
         raise JobFailed("OpenJutsu's target tracks were not found on this worker.")
-    if not 0 < source.stat().st_size <= MAX_TRACKS_BYTES:
-        raise JobFailed("OpenJutsu's target tracks are empty or too large.")
-
-    folder = root / "selection"
-    folder.mkdir()
-    summary = []
-    for appearance_id, person in enumerate(candidates):
-        thumbnail = folder / f"{appearance_id}.jpg"
-        thumbnail.write_bytes(_thumbnail(person))
-        media.upload(thumbnail_key(prefix, appearance_id), thumbnail, "image/jpeg")
-        summary.append({
-            "appearance_id": appearance_id,
-            "start_seconds": round(person["on"][0][0] / FRAMES_PER_SECOND, 2),
-            "end_seconds": round(person["on"][-1][1] / FRAMES_PER_SECOND, 2),
-            "suggested": person["pick"] == 1,
-        })
-    media.upload(tracks_key(prefix), source, "application/octet-stream")
-    # The crops are stored separately; the render only needs the track metadata.
-    stored = {
-        **analysis,
-        "people": [{key: value for key, value in person.items() if key != "image"} for person in analysis["people"]],
-    }
-    record = folder / "analysis.json"
-    record.write_text(json.dumps(stored, separators=(",", ":")), encoding="utf-8")
-    media.upload(analysis_key(prefix), record, "application/json")
-    return summary
+    return path
 
 
-def restore_selection(media, root, prefix, temp_dir):
-    """Download a stored analysis and its tracks; return the analysis and the restored tracks path.
+def _open_masks(archive):
+    """The packed_masks member and its shape: [frames, tracks, height, width / 8], eight pixels per byte, lowest bit first."""
+    stream = archive.open("packed_masks.npy")
+    version = np.lib.format.read_magic(stream)
+    if version == (1, 0):
+        shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
+    elif version == (2, 0):
+        shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
+    else:
+        raise ValueError("unsupported npy version")
+    if len(shape) != 4 or fortran or dtype != np.uint8:
+        raise ValueError("unexpected masks layout")
+    return stream, shape
 
-    The tracks get a fresh name so they cannot collide with files another
-    analysis left in ComfyUI's temp folder on this worker.
-    """
-    folder = root / "selection"
-    record, tracks = folder / "analysis.json", folder / "tracks.npz"
+
+def _read_masks(analysis, temp_dir, wanted=()):
+    """The masks' shape and only the wanted frames: the whole array of a long video is many GB once decompressed."""
+    path = _tracks_path(analysis, temp_dir)
+    frames = {}
     try:
-        media.download(analysis_key(prefix), record, MAX_ANALYSIS_BYTES)
-        media.download(tracks_key(prefix), tracks, MAX_TRACKS_BYTES)
-    except (httpx.HTTPError, ValueError) as exc:
-        raise JobFailed("The saved people analysis is missing or expired. Start a new generation.") from exc
-    try:
-        analysis = json.loads(record.read_text(encoding="utf-8"))
-    except ValueError as exc:
-        raise JobFailed("The saved people analysis is unreadable.") from exc
-    if not isinstance(analysis, dict):
-        raise JobFailed("The saved people analysis is unreadable.")
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    while True:
-        restored = temp_dir / f"h3_montage_people_{secrets.randbelow(10 ** 12):012d}_.npz"
-        try:
-            with restored.open("xb") as stream:
-                stream.write(tracks.read_bytes())
-            break
-        except FileExistsError:
+        with zipfile.ZipFile(path) as archive:
+            stream, shape = _open_masks(archive)
+            with stream:
+                buffer = bytearray(math.prod(shape[1:]))
+                last = max((frame for frame in wanted if frame < shape[0]), default=-1)
+                for frame in range(last + 1):
+                    filled = 0
+                    view = memoryview(buffer)
+                    while filled < len(buffer):
+                        count = stream.readinto(view[filled:])
+                        if not count:
+                            raise ValueError("truncated masks")
+                        filled += count
+                    if frame in wanted:
+                        frames[frame] = np.frombuffer(buffer, np.uint8).reshape(shape[1:]).copy()
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        raise JobFailed("OpenJutsu's target tracks have an unexpected format.") from None
+    return shape, frames
+
+
+def tracks_shape(analysis, temp_dir):
+    """[frames, tracks, height, width / 8] of the saved tracks, read from the header alone."""
+    return _read_masks(analysis, temp_dir)[0]
+
+
+def _inside_share(mask, hint):
+    _, x, y, width, height = hint
+    rows, columns = mask.shape
+    pad_x, pad_y = width * BOX_PADDING, height * BOX_PADDING
+    left = max(0, math.floor((x - pad_x) * columns))
+    right = min(columns, math.ceil((x + width + pad_x) * columns))
+    top = max(0, math.floor((y - pad_y) * rows))
+    bottom = min(rows, math.ceil((y + height + pad_y) * rows))
+    total = int(mask.sum())
+    return int(mask[top:bottom, left:right].sum()) / total if total else None
+
+
+def picked_appearances(analysis, targets, temp_dir):
+    """Indices into selection_candidates() of every appearance of a picked person."""
+    candidates = selection_candidates(analysis)
+    wanted = {round(hint[0] * FRAMES_PER_SECOND) for target in targets for hint in target}
+    shape, packed = _read_masks(analysis, temp_dir, wanted)
+    frames, tracks = shape[:2]
+    matched = []
+    for index, person in enumerate(candidates):
+        if person["track"] >= tracks:
             continue
-    analysis["tracks"] = restored.name
-    return analysis, restored
+        for target in targets:
+            hits = checks = 0
+            for hint in target:
+                frame = round(hint[0] * FRAMES_PER_SECOND)
+                if frame >= frames or not any(start <= frame < end for start, end in person["on"]):
+                    continue
+                mask = np.unpackbits(packed[frame][person["track"]], axis=-1, bitorder="little")
+                share = _inside_share(mask, hint)
+                if share is None:
+                    continue
+                checks += 1
+                hits += share >= MIN_INSIDE
+            if hits and hits * 2 >= checks:
+                matched.append(index)
+                break
+    return matched
+
+
+def picked_render_strategy(analysis, targets, temp_dir):
+    matched = picked_appearances(analysis, targets, temp_dir)
+    if not matched:
+        raise StrategySelectionFailed("None of the picked people could be found in OpenJutsu's tracks.")
+    return confirmed_render_strategy(analysis, matched)

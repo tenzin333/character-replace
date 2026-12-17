@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
+import numpy as np
 
 from worker.render import (
     JobFailed, _save_output, submit_people_analysis, submit_render,
@@ -47,6 +48,7 @@ class RunpodWorkerTests(unittest.TestCase):
             patch("worker.runpod_worker_handler.open_private_media"),
             patch("worker.runpod_worker_handler.OpenJutsuClient"),
             patch("worker.runpod_worker_handler.stage_inputs"),
+            patch("worker.runpod_worker_handler.fit_source_video", side_effect=lambda root, job: job["video_path"]),
             patch("worker.runpod_worker_handler.submit_people_analysis", return_value="analysis-1"),
             patch("worker.runpod_worker_handler.wait_for_people_analysis", return_value=analysis),
             patch("worker.runpod_worker_handler.submit_render", return_value="render-1") as submit,
@@ -76,147 +78,121 @@ class RunpodWorkerTests(unittest.TestCase):
             "strategy_reason": "one target among multiple people",
         })
 
-    def selection_analysis(self):
-        jpeg = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xe0crop").decode()
+    def picked_analysis(self, temp):
+        """Two people: track 4 on the left until frame 70, track 7 on the right after it."""
+        masks = np.zeros((144, 8, 64, 64), dtype=bool)
+        masks[0:70, 4, 10:60, 6:19] = True
+        masks[72:144, 7, 10:60, 38:51] = True
+        masks[10:14, 5, 0:2, 0:2] = True
+        np.savez_compressed(
+            Path(temp, "h3_montage_people_00002_.npz"),
+            packed_masks=np.packbits(masks, axis=-1, bitorder="little"),
+            orig_size=np.array([64, 64]),
+        )
         return {
             "frames": 144,
             "tracks": "h3_montage_people_00002_.npz",
             "people": [
-                {"track": 4, "start": 0, "end": 70, "role": 1, "pick": 1,
-                 "on": [[0, 70]], "area": 0.31, "image": jpeg},
-                # A brief, tiny flicker is not offered for selection.
-                {"track": 5, "start": 10, "end": 14, "role": 0, "pick": 0,
-                 "on": [[10, 14]], "area": 0.001, "image": jpeg},
-                {"track": 7, "start": 70, "end": 144, "role": 0, "pick": 0,
-                 "on": [[72, 100], [110, 144]], "area": 0.22, "image": jpeg},
+                {"track": 4, "start": 0, "end": 70, "role": 0, "pick": 0, "on": [[0, 70]], "area": 0.16},
+                # A brief, tiny flicker is never a candidate.
+                {"track": 5, "start": 10, "end": 14, "role": 0, "pick": 0, "on": [[10, 14]], "area": 0.001},
+                {"track": 7, "start": 70, "end": 144, "role": 1, "pick": 1,
+                 "on": [[72, 100], [110, 144]], "area": 0.16},
             ],
         }
 
-    def run_phase(self, phase_input, *, analysis=None, media=None, temp=None, render=None):
+    def run_picked(self, targets, temp, analysis, extra=None, env=None):
         with (
-            patch("worker.runpod_worker_handler.open_private_media") as open_media,
+            patch("worker.runpod_worker_handler.open_private_media"),
             patch("worker.runpod_worker_handler.OpenJutsuClient"),
             patch("worker.runpod_worker_handler.stage_inputs"),
+            patch("worker.runpod_worker_handler.fit_source_video", side_effect=lambda root, job: job["video_path"]),
             patch("worker.runpod_worker_handler.submit_people_analysis", return_value="analysis-1") as analyze,
             patch("worker.runpod_worker_handler.wait_for_people_analysis", return_value=analysis),
-            patch("worker.runpod_worker_handler.submit_render", return_value="render-1", side_effect=render) as submit,
+            patch("worker.runpod_worker_handler.submit_render", return_value="render-1") as submit,
             patch("worker.runpod_worker_handler.wait_for_result", return_value=f"{PREFIX}/result.mp4"),
             patch("worker.runpod_worker_handler.screen_video", return_value="cleared"),
+            patch("worker.runpod_worker_handler.MemoryLog"),
+            patch("builtins.print") as printed,
             patch.dict(os.environ, {
                 "OPENJUTSU_API_ORIGIN": "http://openjutsu", "OPENJUTSU_PASSWORD": "password",
-                "COMFYUI_TEMP_DIR": str(temp),
+                "COMFYUI_TEMP_DIR": str(temp), **(env or {}),
             }),
         ):
-            open_media.return_value.__enter__.return_value = media
-            result = handler({"input": {**INPUT, **phase_input}})
-        return result, analyze, submit
+            result = handler({"input": {**INPUT, "targets": targets, **(extra or {})}})
+        self.analyze, self.printed = analyze, printed
+        return result, submit
 
-    def test_analyze_phase_saves_candidates_for_review_without_rendering(self):
-        uploads = {}
-        media = Mock()
-        media.upload.side_effect = lambda key, path, content_type: uploads.__setitem__(
-            key, (content_type, path.read_bytes()))
+    # The browser saw the left person at 0.5 s and 2 s, the right person at 4 s and 5.5 s.
+    LEFT = [[0.5, 0.1, 0.16, 0.2, 0.78], [2.0, 0.1, 0.16, 0.2, 0.78]]
+    RIGHT = [[4.0, 0.6, 0.16, 0.2, 0.78], [5.5, 0.6, 0.16, 0.2, 0.78]]
+
+    def test_renders_only_the_person_picked_in_the_browser(self):
         with TemporaryDirectory() as temp:
-            Path(temp, "h3_montage_people_00002_.npz").write_bytes(b"packed masks")
-            result, _, submit = self.run_phase(
-                {"phase": "analyze"}, analysis=self.selection_analysis(), media=media, temp=Path(temp))
-
-        submit.assert_not_called()
-        self.assertEqual(result, {
-            "analysis_path": f"{PREFIX}/analysis.json",
-            "candidates": [
-                {"appearance_id": 0, "start_seconds": 0.0, "end_seconds": 2.92, "suggested": True},
-                {"appearance_id": 1, "start_seconds": 3.0, "end_seconds": 6.0, "suggested": False},
-            ],
-        })
-        self.assertEqual(uploads[f"{PREFIX}/tracks.npz"], ("application/octet-stream", b"packed masks"))
-        self.assertEqual(uploads[f"{PREFIX}/candidates/1.jpg"], ("image/jpeg", b"\xff\xd8\xff\xe0crop"))
-        self.assertNotIn(f"{PREFIX}/candidates/2.jpg", uploads)
-        content_type, stored = uploads[f"{PREFIX}/analysis.json"]
-        self.assertEqual(content_type, "application/json")
-        self.assertNotIn("image", json.loads(stored)["people"][0])
-
-    def test_analyze_phase_without_candidates_reports_unconfirmed_target(self):
-        analysis = {**self.selection_analysis(), "people": []}
-        with TemporaryDirectory() as temp:
-            result, _, submit = self.run_phase(
-                {"phase": "analyze"}, analysis=analysis, media=Mock(), temp=Path(temp))
-        self.assertEqual(result, {"failure_code": "target_unconfirmed"})
-        submit.assert_not_called()
-
-    def test_render_phase_renders_only_the_confirmed_appearances(self):
-        stored = {**self.selection_analysis()}
-        for person in stored["people"]:
-            del person["image"]
-        media = Mock()
-
-        def download(key, destination, limit):
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            content = {
-                f"{PREFIX}/analysis.json": json.dumps(stored).encode(),
-                f"{PREFIX}/tracks.npz": b"packed masks",
-            }[key]
-            destination.write_bytes(content)
-
-        media.download.side_effect = download
-        seen = {}
-        with TemporaryDirectory() as temp:
-            def submit_render(client, root, job):
-                tracks = job["strategy"]["tracks"]
-                seen["tracks"] = Path(temp, tracks).read_bytes()
-                return "render-1"
-
-            result, analyze, _ = self.run_phase(
-                {"phase": "render", "appearance_ids": [1]}, media=media, temp=Path(temp), render=submit_render)
-            left_over = list(Path(temp).iterdir())
-
-        analyze.assert_not_called()
-        self.assertEqual(seen["tracks"], b"packed masks")
-        self.assertEqual(left_over, [])
-        self.assertEqual(result["render_mode"], "montage")
-        self.assertEqual(result["strategy_reason"], "user-confirmed target tracks")
-
-    def test_render_phase_passes_selected_labels_to_the_renderer(self):
-        stored = {**self.selection_analysis()}
-        media = Mock()
-        media.download.side_effect = lambda key, destination, limit: (
-            destination.parent.mkdir(parents=True, exist_ok=True),
-            destination.write_bytes(json.dumps(stored).encode() if key.endswith(".json") else b"npz"),
-        )
-        with TemporaryDirectory() as temp:
-            _, _, submit = self.run_phase(
-                {"phase": "render", "appearance_ids": [0, 1]}, media=media, temp=Path(temp))
+            # The description matched the right person; the user's pick wins.
+            result, submit = self.run_picked([self.LEFT], temp, self.picked_analysis(temp))
         strategy = submit.call_args.args[2]["strategy"]
         self.assertEqual(strategy["mode"], "montage")
-        self.assertRegex(strategy["tracks"], r"^h3_montage_people_\d{12}_\.npz$")
-        self.assertEqual(strategy["labels"], (
+        self.assertEqual(strategy["tracks"], "h3_montage_people_00002_.npz")
+        self.assertEqual(strategy["labels"], ({"track": 4, "start": 0, "end": 70, "role": 1},))
+        self.assertEqual(result["strategy_reason"], "user-confirmed target tracks")
+
+    def test_every_picked_person_is_replaced(self):
+        with TemporaryDirectory() as temp:
+            _, submit = self.run_picked([self.LEFT, self.RIGHT], temp, self.picked_analysis(temp))
+        self.assertEqual(submit.call_args.args[2]["strategy"]["labels"], (
             {"track": 4, "start": 0, "end": 70, "role": 1},
             {"track": 7, "start": 72, "end": 100, "role": 1},
             {"track": 7, "start": 110, "end": 144, "role": 1},
         ))
 
-    def test_render_phase_with_an_unknown_appearance_returns_credits(self):
-        stored = {**self.selection_analysis()}
-        media = Mock()
-        media.download.side_effect = lambda key, destination, limit: (
-            destination.parent.mkdir(parents=True, exist_ok=True),
-            destination.write_bytes(json.dumps(stored).encode() if key.endswith(".json") else b"npz"),
-        )
+    def test_a_pick_that_matches_no_tracked_person_returns_credits(self):
+        empty_corner = [[1.0, 0.85, 0.0, 0.1, 0.1], [5.0, 0.85, 0.0, 0.1, 0.1]]
         with TemporaryDirectory() as temp:
-            result, _, submit = self.run_phase(
-                {"phase": "render", "appearance_ids": [2]}, media=media, temp=Path(temp))
-            left_over = list(Path(temp).iterdir())
+            result, submit = self.run_picked([empty_corner], temp, self.picked_analysis(temp))
         self.assertEqual(result, {"failure_code": "target_unconfirmed"})
         submit.assert_not_called()
-        self.assertEqual(left_over, [])
 
-    def test_render_phase_requires_a_selection_before_network_access(self):
+    def test_skips_the_analysis_when_the_browser_saw_only_the_picked_person(self):
+        with TemporaryDirectory() as temp:
+            result, submit = self.run_picked([self.LEFT], temp, self.picked_analysis(temp), {"only_person": True})
+        self.analyze.assert_not_called()
+        self.assertEqual(submit.call_args.args[2]["strategy"], {"mode": "simple", "tracks": None, "labels": ()})
+        self.assertEqual(result["render_mode"], "simple")
+
+    def test_analyzes_unless_the_only_person_claim_is_exact_and_allowed(self):
+        cases = (
+            ({"only_person": True}, [self.LEFT, self.RIGHT], {}),
+            ({"only_person": "true"}, [self.LEFT], {}),
+            ({"only_person": True}, [self.LEFT], {"ANALYZE_SOLE_PERSON": "1"}),
+        )
+        for extra, targets, env in cases:
+            with self.subTest(extra=extra, targets=len(targets), env=env), TemporaryDirectory() as temp:
+                _, submit = self.run_picked(targets, temp, self.picked_analysis(temp), extra, env)
+                self.analyze.assert_called_once()
+                self.assertEqual(submit.call_args.args[2]["strategy"]["mode"], "montage")
+
+    def test_logs_how_many_tracks_the_analysis_kept(self):
+        with TemporaryDirectory() as temp:
+            self.run_picked([self.LEFT], temp, self.picked_analysis(temp))
+        lines = [" ".join(map(str, call.args)) for call in self.printed.call_args_list]
+        # 144 frames x 8 tracks x 64 rows x 8 bytes.
+        self.assertIn("People analysis: 144 frames, 3 appearances, 8 tracks (0.0 GB of masks)", lines)
+
+    def test_unreadable_tracks_fail_the_pick_instead_of_crashing(self):
+        with TemporaryDirectory() as temp:
+            analysis = self.picked_analysis(temp)
+            path = Path(temp, analysis["tracks"])
+            path.write_bytes(path.read_bytes()[:200])
+            with self.assertRaisesRegex(JobFailed, "unexpected format"):
+                self.run_picked([self.LEFT], temp, analysis)
+
+    def test_malformed_picks_are_rejected_before_network_access(self):
         with patch.object(httpx, "Client") as client:
-            for selection in (None, [], ["0"], [True], list(range(61))):
-                with self.subTest(selection=selection), self.assertRaisesRegex(JobFailed, "at least one person"):
-                    handler({"input": {**INPUT, "phase": "render", "appearance_ids": selection}})
-            with self.assertRaisesRegex(JobFailed, "Unknown job phase"):
-                handler({"input": {**INPUT, "phase": "preview"}})
+            for targets in ([], [[]], [[[1, 0, 0, 0.5]]], [[[7, 0, 0, 0.5, 0.5]]], [[[1, 0.8, 0, 0.5, 0.5]]],
+                            [[["1", 0, 0, 0.5, 0.5]]], [[[1, 0, 0, 0, 0.5]]], [self.LEFT] * 11, "left"):
+                with self.subTest(targets=targets), self.assertRaisesRegex(JobFailed, "picked people are invalid"):
+                    handler({"input": {**INPUT, "targets": targets}})
             client.assert_not_called()
 
     def test_people_analysis_submits_video_and_role_without_reference_picture(self):
@@ -320,6 +296,24 @@ class RunpodWorkerTests(unittest.TestCase):
             ):
                 submit_render(client, root, {**INPUT, "duration_seconds": 15})
 
+    def test_a_part_over_30_seconds_is_refused_before_network_access(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / INPUT["video_path"]
+            image = root / INPUT["image_path"]
+            video.parent.mkdir(parents=True)
+            video.write_bytes(b"video")
+            image.write_bytes(b"image")
+            client = Mock()
+            with patch("worker.render.video_duration_seconds", return_value=120), self.assertRaises(JobFailed):
+                submit_render(client, root, {**INPUT, "duration_seconds": 31})
+            client.post.assert_not_called()
+
+    def test_handler_refuses_a_bad_start_or_a_long_part(self):
+        for change in ({"duration_seconds": 31}, {"start_seconds": -1}, {"start_seconds": 1.5}, {"start_seconds": "4"}):
+            with self.subTest(change=change), self.assertRaises(JobFailed):
+                handler({"input": {**INPUT, **change}})
+
     def test_long_form_render_uses_full_length_and_context_chunks(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -328,7 +322,7 @@ class RunpodWorkerTests(unittest.TestCase):
             video.parent.mkdir(parents=True)
             video.write_bytes(b"video")
             image.write_bytes(b"image")
-            for requested in (23, 300):
+            for requested in (23, 30):
                 with self.subTest(duration=requested):
                     client = Mock()
                     client.post.return_value.status_code = 202
@@ -487,6 +481,8 @@ class RunpodWorkerTests(unittest.TestCase):
             )),
             patch("worker.render.video_duration_seconds", return_value=6),
             patch("worker.render.time.sleep"),
+            # Already within the 768p processing size, so the upload is sent as it is.
+            patch("worker.render.video_size", return_value=(1280, 720)),
             patch("worker.runpod_worker_handler.screen_video", side_effect=["cleared", "nsfw"]),
         ):
             for verdict in ("cleared", "nsfw"):

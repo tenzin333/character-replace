@@ -21,8 +21,16 @@ MAX_RESULT_BYTES = 250 * 1024 * 1024
 MAX_ANALYSIS_BYTES = 10 * 1024 * 1024
 MAX_VIDEO_DURATION_SECONDS = 5 * 60
 MIN_OUTPUT_DURATION_SECONDS = 3
-MAX_OUTPUT_DURATION_SECONDS = 5 * 60
+# Users pick a part of at most 30 s (point A to point B) of a source of up to 5 minutes.
+MAX_OUTPUT_DURATION_SECONDS = 30
 OPENJUTSU_CHUNK_SECONDS = 15
+MIN_PROCESSING_SHORT_EDGE = 720
+# 16 Mb/s video keeps a 30-second part (plus CUT_MARGIN_SECONDS) under MAX_VIDEO_BYTES with its audio.
+FITTED_VIDEO_BITRATE = "16M"
+FITTED_VIDEO_BUFFER = "32M"
+# A cut part runs this much past B, so its length never falls short of the part by a frame;
+# OpenJutsu's length setting ends the analysis and the render at B exactly.
+CUT_MARGIN_SECONDS = 1
 OUTPUT_DURATION_TOLERANCE_SECONDS = 1
 # The proxy emits a base64url file reference followed by a SHA-256 HMAC.
 OUTPUT_ID = r"(?:[A-Za-z0-9_-]{1,128}|[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{43})"
@@ -68,6 +76,88 @@ def validate_video_duration(path):
     if duration > MAX_VIDEO_DURATION_SECONDS:
         raise JobFailed("Source video must be 5 minutes or shorter.")
     return duration
+
+
+def video_size(path):
+    """(width, height) of the first video stream, before any rotation."""
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json", str(path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        stream = json.loads(result.stdout)["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+    except (FileNotFoundError, IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError,
+            subprocess.SubprocessError) as exc:
+        raise JobFailed("Could not read the source video size.") from exc
+    if width <= 0 or height <= 0:
+        raise JobFailed("Could not read the source video size.")
+    return width, height
+
+
+def processing_short_edge(resolution):
+    """The short edge the source is reduced to before ComfyUI loads it.
+
+    ComfyUI holds every source frame in memory as 32-bit floats: a 140 s 1080p video is about 84 GB.
+    People tracking works at 1008 px on the long side, which a 720p frame already covers, and the
+    render works at the chosen resolution, so frames above the larger of the two add memory, not quality.
+    """
+    return max(MIN_PROCESSING_SHORT_EDGE, int(resolution.removesuffix("p")))
+
+
+def fit_source_video(root, job):
+    """Return the storage key of the video to process: the source, or a prepared copy beside it.
+
+    The copy starts at the chosen start (point A) and, when the source is larger than processing needs,
+    is reduced. The analysis and the render must read the same file: the render checks the tracks against it.
+    """
+    source = input_file(root, job["video_path"], VIDEO_EXTENSIONS, MAX_VIDEO_BYTES)
+    width, height = video_size(source)
+    edge = processing_short_edge(job.get("resolution", "480p"))
+    start = job.get("start_seconds", 0)
+    duration = job.get("duration_seconds", MAX_OUTPUT_DURATION_SECONDS)
+    reduce = min(width, height) > edge
+    if not start and not reduce:
+        print(f"Source video: {width}x{height}, processed as uploaded.", flush=True)
+        return job["video_path"]
+    if start and start + MIN_OUTPUT_DURATION_SECONDS > video_duration_seconds(source):
+        raise JobFailed("The chosen part starts after the end of the video.")
+    key = job["video_path"].rsplit("/", 1)[0] + "/source-fitted.mp4"
+    destination = (root / key).resolve()
+    # Decoding from just before A and dropping frames up to it makes the cut frame-exact.
+    cut = ["-ss", str(start)] if start else []
+    length = ["-t", str(duration + CUT_MARGIN_SECONDS)] if start else []
+    # Autorotation is on, so iw/ih below are the upright frame; the short edge becomes `edge`.
+    scale = ["-vf", f"scale='if(gte(iw,ih),-2,{edge})':'if(gte(iw,ih),{edge},-2)':flags=lanczos"] if reduce else []
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-y", *cut, "-i", str(source), *length,
+                "-map", "0:v:0", "-map", "0:a:0?", *scale, "-fps_mode", "passthrough",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                "-maxrate", FITTED_VIDEO_BITRATE, "-bufsize", FITTED_VIDEO_BUFFER, "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(destination),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=900,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+        raise JobFailed("Could not prepare the source video for processing.") from exc
+    done = []
+    if start:
+        done.append(f"cut from {start} s for {duration} s")
+    if reduce:
+        done.append(f"reduced to {edge}p")
+    print(f"Source video: {width}x{height}, {' and '.join(done)} for processing.", flush=True)
+    input_file(root, key, VIDEO_EXTENSIONS, MAX_VIDEO_BYTES)
+    return key
 
 
 def input_file(root, name, extensions, size_limit):

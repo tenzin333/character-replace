@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
 import {
-  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_OUTPUT_DURATION_SECONDS,
+  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS,
   MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
@@ -141,7 +141,13 @@ export async function submitJob(request: Request) {
   const durationSeconds = typeof data.durationSeconds === "number" ? data.durationSeconds : null;
   if (durationSeconds === null || !Number.isInteger(durationSeconds) || durationSeconds < MIN_VIDEO_DURATION_SECONDS
       || durationSeconds > MAX_OUTPUT_DURATION_SECONDS) {
-    throw new ApiError(400, `Choose an output duration between ${MIN_VIDEO_DURATION_SECONDS} and ${MAX_OUTPUT_DURATION_SECONDS} seconds.`);
+    throw new ApiError(400, `Choose a part between ${MIN_VIDEO_DURATION_SECONDS} and ${MAX_OUTPUT_DURATION_SECONDS} seconds long.`);
+  }
+  // Point A; the worker checks the part ends within the source.
+  const startSeconds = data.startSeconds === undefined ? 0 : data.startSeconds;
+  if (typeof startSeconds !== "number" || !Number.isInteger(startSeconds) || startSeconds < 0
+      || startSeconds + durationSeconds > MAX_SOURCE_DURATION_SECONDS) {
+    throw new ApiError(400, "Choose a part that lies within the video.");
   }
   const targets = picked ? parseTargets(data.targets, durationSeconds) : null;
   if (picked && !targets) throw new ApiError(400, "The people you picked could not be read. Pick them again.");
@@ -178,9 +184,9 @@ export async function submitJob(request: Request) {
     }
     const renderSeed = randomInt(2 ** 32);
     const { rows: [job] } = await db.query(
-      `INSERT INTO character_jobs (status, video_path, image_path, role, resolution, duration_seconds, credit_cost, seed, owner_id, public_id, consent_at, provider_id, target_hints)
-       VALUES ('submitting',$1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11::jsonb) RETURNING id`,
-      [intent.video_path, intent.image_path, role, resolution, durationSeconds, creditCost, renderSeed, user.id, id, providerRef(runpod.endpointId),
+      `INSERT INTO character_jobs (status, video_path, image_path, role, resolution, duration_seconds, start_seconds, credit_cost, seed, owner_id, public_id, consent_at, provider_id, target_hints)
+       VALUES ('submitting',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now(),$11,$12::jsonb) RETURNING id`,
+      [intent.video_path, intent.image_path, role, resolution, durationSeconds, startSeconds, creditCost, renderSeed, user.id, id, providerRef(runpod.endpointId),
         targets ? JSON.stringify(targets) : null],
     );
     await db.query("UPDATE beta_accounts SET credits = credits - $2 WHERE id = $1", [user.id, creditCost]);
@@ -190,7 +196,7 @@ export async function submitJob(request: Request) {
   });
   if (seed === null) return json({ id }, 202);
   const status = await dispatchRender(runpod, id, {
-    video_path: intent.video_path, image_path: intent.image_path, role, resolution, duration_seconds: durationSeconds, seed,
+    video_path: intent.video_path, image_path: intent.image_path, role, resolution, duration_seconds: durationSeconds, start_seconds: startSeconds, seed,
     ...(targets ? { targets } : {}),
     ...(onlyPerson ? { only_person: true } : {}),
   });

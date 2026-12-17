@@ -85,8 +85,12 @@ function thumbnail(canvas: HTMLCanvasElement, box: Box) {
   return output.toDataURL("image/jpeg", 0.82);
 }
 
-/** Scan a local video for the distinct people in it, in order of first appearance. */
-export async function scanPeople(file: File, onProgress: (share: number) => void, signal: AbortSignal): Promise<ScanResult> {
+/**
+ * Scan the part of a local video from start for length seconds for the distinct people in it, in order of first
+ * appearance. Every time in the result counts from start, as the renderer's do: it gets only that part.
+ */
+export async function scanPeople(file: File, part: { start: number; length: number }, onProgress: (share: number) => void,
+  signal: AbortSignal): Promise<ScanResult> {
   const { detector, embedder } = await loadModels();
   const url = URL.createObjectURL(file);
   const video = document.createElement("video");
@@ -97,8 +101,8 @@ export async function scanPeople(file: File, onProgress: (share: number) => void
     const ready = waitFor(video, "loadeddata", signal);
     video.src = url;
     await ready;
-    const duration = Math.min(video.duration || 0, 300);
-    if (!duration) throw new Error("The video could not be read for people detection.");
+    const duration = Math.min(video.duration || 0, part.start + part.length) - part.start;
+    if (!(duration > 0)) throw new Error("The video could not be read for people detection.");
     const gap = Math.max(MIN_GAP_SECONDS, duration / MAX_SAMPLES);
     const times: number[] = [];
     for (let t = 0; t < duration; t += gap) times.push(Math.round(t * 1000) / 1000);
@@ -113,7 +117,7 @@ export async function scanPeople(file: File, onProgress: (share: number) => void
     const others: number[] = [];
     for (const [sample, t] of times.entries()) {
       const seeked = waitFor(video, "seeked", signal);
-      video.currentTime = t;
+      video.currentTime = part.start + t;
       await seeked;
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
       const sightings: Sighting[] = [];

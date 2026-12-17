@@ -33,6 +33,113 @@ NODES = {
 }
 NODE_REVISIONS = {
     "ComfyUI-MiniMaxH3-Context-Loop": "43afeffcc570beb5f7382593e79e4b211c7e02f6",
+    # Pinned so the memory patches below always find the code they were written for.
+    "comfyui-h3-oneclick-swap": "e44a56e92920000e675d14be484aea0d7498d63e",
+    "ComfyUI-VideoHelperSuite": "079c7abc852394afeec2f516696b13372e23fb35",
+}
+
+# Copied into ComfyUI's folder: the patched nodes import it to keep big tensors on disk.
+SPILL_MODULE = Path(__file__).with_name("character_replace_spill.py")
+SPILL_IMPORT = "import character_replace_spill"
+
+# Memory patches for long videos. SAM 3 keeps every tracked person's mask for every frame (about 0.43 GB per track
+# for 140 s), and two steps briefly held all of it again: ComfyUI's tracker padded every frame and then stacked
+# them into a second copy, and H3 Track Crops unpacked each track for the whole video at once (about 7 GB per
+# track) just to measure it. Both now produce the same result in place or in slices.
+# The video itself is the rest: every frame as float32 (about 11 MB at 720p), plus whole-video copies scaled for
+# SAM (about 7 MB a frame) and the motion reference. The loader, the scaler, the tracker and H3 Montage Tracks now
+# put those tensors in files on the container disk (character_replace_spill.py) when CHARACTER_REPLACE_SPILL_DIR
+# is set, and fall back to RAM as before when it is not or the disk is full.
+MEMORY_PATCHES = (
+    (
+        Path("comfy/ldm/sam3/tracker.py"),
+        "        max_obj = max(m.shape[0] for m in all_masks if m is not None)\n"
+        "        sample = next(m for m in all_masks if m is not None)\n"
+        "        empty_packed = torch.zeros(max_obj, *sample.shape[1:], dtype=torch.uint8, device=sample.device)\n"
+        "        for i, m in enumerate(all_masks):\n"
+        "            if m is None:\n"
+        "                all_masks[i] = empty_packed\n"
+        "            elif m.shape[0] < max_obj:\n"
+        "                pad = torch.zeros(max_obj - m.shape[0], *m.shape[1:], dtype=torch.uint8, device=m.device)\n"
+        "                all_masks[i] = torch.cat([m, pad], dim=0)\n"
+        "        return {\"packed_masks\": torch.stack(all_masks, dim=0), \"n_frames\": N, \"scores\": obj_scores}\n",
+        "        max_obj = max(m.shape[0] for m in all_masks if m is not None)\n"
+        "        sample = next(m for m in all_masks if m is not None)\n"
+        "        # character-replace memory patch: fill one tensor and free each frame once copied.\n"
+        "        # On the worker that tensor is a file on disk, not RAM (character_replace_spill).\n"
+        "        shape = (len(all_masks), max_obj, *sample.shape[1:])\n"
+        "        packed = None\n"
+        "        if sample.device.type == \"cpu\":\n"
+        "            " + SPILL_IMPORT + "\n"
+        "            packed = character_replace_spill.empty(shape, torch.uint8, \"people masks\")\n"
+        "        if packed is None:\n"
+        "            packed = torch.zeros(shape, dtype=torch.uint8, device=sample.device)\n"
+        "        del sample\n"
+        "        for i, m in enumerate(all_masks):\n"
+        "            if m is not None:\n"
+        "                packed[i, :m.shape[0]] = m\n"
+        "                all_masks[i] = None\n"
+        "        return {\"packed_masks\": packed, \"n_frames\": N, \"scores\": obj_scores}\n",
+    ),
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "            m = unpack_masks(packed[:, i])\n"
+        "            areas = m.sum((1, 2)).tolist()\n"
+        "            least = MIN_AREA * m.shape[1] * m.shape[2]\n",
+        "            # character-replace memory patch: measure the track in slices of frames.\n"
+        "            areas = [a for j in range(0, packed.shape[0], 64) for a in unpack_masks(packed[j:j + 64, i]).sum((1, 2)).tolist()]\n"
+        "            least = MIN_AREA * packed.shape[2] * packed.shape[3] * 8\n",
+    ),
+    (
+        Path("custom_nodes/ComfyUI-VideoHelperSuite/videohelpersuite/load_video_nodes.py"),
+        "        images = torch.from_numpy(np.fromiter(gen, np.dtype((np.float32, (new_height, new_width, 4 if alpha else 3)))))\n",
+        "        # character-replace memory patch: write the frames to a file on disk instead of RAM.\n"
+        "        " + SPILL_IMPORT + "\n"
+        "        images = character_replace_spill.frames(gen, (new_height, new_width, 4 if alpha else 3), yieldable_frames)\n"
+        "        if images is None:\n"
+        "            images = torch.from_numpy(np.fromiter(gen, np.dtype((np.float32, (new_height, new_width, 4 if alpha else 3)))))\n",
+    ),
+    (
+        Path("comfy_extras/nodes_images.py"),
+        "        samples = image.movedim(-1, 1)\n"
+        "        s = comfy.utils.common_upscale(samples, width, height, upscale_method, \"disabled\")\n"
+        "        s = s.movedim(1, -1)\n"
+        "        return IO.NodeOutput(s)\n",
+        "        samples = image.movedim(-1, 1)\n"
+        "        # character-replace memory patch: scale a long video in batches into a file on disk instead of RAM.\n"
+        "        " + SPILL_IMPORT + "\n"
+        "        s = character_replace_spill.upscale(samples, width, height, upscale_method)\n"
+        "        if s is None:\n"
+        "            s = comfy.utils.common_upscale(samples, width, height, upscale_method, \"disabled\")\n"
+        "        s = s.movedim(1, -1)\n"
+        "        return IO.NodeOutput(s)\n",
+    ),
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "            packed = torch.from_numpy(data[\"packed_masks\"])\n",
+        "            # character-replace memory patch: stream the masks into a file on disk instead of RAM.\n"
+        "            " + SPILL_IMPORT + "\n"
+        "            packed = character_replace_spill.npz_member(path, \"packed_masks\", \"people masks\")\n"
+        "            if packed is None:\n"
+        "                packed = torch.from_numpy(data[\"packed_masks\"])\n",
+    ),
+)
+
+# What an earlier build wrote in place of a patch's original, for a Pod whose ComfyUI was patched before: the
+# core ComfyUI files are not reset by git like the pinned nodes.
+EARLIER_PATCHES = {
+    Path("comfy/ldm/sam3/tracker.py"): (
+        "        max_obj = max(m.shape[0] for m in all_masks if m is not None)\n"
+        "        sample = next(m for m in all_masks if m is not None)\n"
+        "        # character-replace memory patch: fill one tensor and free each frame once copied.\n"
+        "        packed = torch.zeros(len(all_masks), max_obj, *sample.shape[1:], dtype=torch.uint8, device=sample.device)\n"
+        "        del sample\n"
+        "        for i, m in enumerate(all_masks):\n"
+        "            if m is not None:\n"
+        "                packed[i, :m.shape[0]] = m\n"
+        "                all_masks[i] = None\n"
+        "        return {\"packed_masks\": packed, \"n_frames\": N, \"scores\": obj_scores}\n",
+    ),
 }
 
 MODELS = (
@@ -122,6 +229,23 @@ def install_nodes():
         if requirements.exists() and not marker.exists():
             run([sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)])
             marker.write_text("ok")
+    patch_memory_spikes()
+
+
+def patch_memory_spikes(comfy=None):
+    """Apply MEMORY_PATCHES; fail the build if upstream code no longer matches, rather than ship unpatched."""
+    comfy = Path(comfy or COMFY)
+    shutil.copyfile(SPILL_MODULE, comfy / SPILL_MODULE.name)
+    for relative, original, replacement in MEMORY_PATCHES:
+        path = comfy / relative
+        source = path.read_text(encoding="utf-8")
+        if replacement in source:
+            continue
+        found = [text for text in (original, *EARLIER_PATCHES.get(relative, ())) if source.count(text) == 1]
+        if not found:
+            raise RuntimeError(f"{relative} changed upstream; the memory patch needs updating")
+        path.write_text(source.replace(found[0], replacement), encoding="utf-8")
+        log(f"patched {relative} for long-video memory use")
 
 
 def build_app():
@@ -219,6 +343,123 @@ def fetch_model(spec):
     raise RuntimeError(f"could not fetch {destination.name}")
 
 
+def filesystem_type(path):
+    """The type of the filesystem holding path, from /proc/mounts; None off Linux."""
+    try:
+        mounts = Path("/proc/mounts").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    path, best = Path(path).resolve().as_posix(), ("", None)
+    for line in mounts:
+        fields = line.split()
+        if len(fields) > 2:
+            mount = fields[1].replace("\\040", " ")
+            if (path == mount or path.startswith(mount.rstrip("/") + "/")) and len(mount) > len(best[0]):
+                best = (mount, fields[2])
+    return best[1]
+
+
+def forget_cached(file, offset=0, length=0):
+    """Ask the kernel to drop a file's pages from the page cache, which the container's memory limit counts."""
+    if hasattr(os, "posix_fadvise"):
+        os.posix_fadvise(file.fileno(), offset, length, os.POSIX_FADV_DONTNEED)
+
+
+# The volume serves one read stream at about 80 MB/s; many streams at once read it much faster.
+STAGE_STREAMS = int(os.environ.get("MODEL_STAGE_STREAMS", "16"))
+STAGE_CHUNK = 256 << 20
+STAGE_BUFFER = 8 << 20
+
+
+def copy_range(origin, partial, offset, length):
+    """Copy one byte range of origin into the same range of partial, then drop both from the page cache."""
+    with open(origin, "rb") as source, open(partial, "r+b") as target:
+        source.seek(offset)
+        target.seek(offset)
+        buffer = bytearray(min(STAGE_BUFFER, length))
+        remaining = length
+        while remaining:
+            view = memoryview(buffer)[:min(len(buffer), remaining)]
+            read = source.readinto(view)
+            if not read:
+                raise RuntimeError(f"{origin} ended early at byte {offset + length - remaining}")
+            target.write(view[:read])
+            remaining -= read
+        target.flush()
+        forget_cached(source, offset, length)
+        forget_cached(target, offset, length)
+
+
+def stage_models(source):
+    """Copy the model files the worker uses, and nothing else, from the model volume to MODEL_DIR.
+
+    Each file is split into chunks that STAGE_STREAMS threads copy at once. Copying leaves every byte in
+    the page cache twice (read and written). The limit counts that cache, so each chunk is dropped from it
+    once copied: ComfyUI reads the weights back when it loads them.
+    """
+    kind = filesystem_type(MODEL_DIR.parent)
+    if kind == "tmpfs":
+        raise RuntimeError(f"{MODEL_DIR} is in memory (tmpfs); point COMFY_MODELS_DIR at the container disk.")
+    log(f"staging models from {source} to {MODEL_DIR} ({kind or 'unknown'} filesystem, {STAGE_STREAMS} streams)")
+
+    files = []
+    for spec in MODELS:
+        destination = model_path(spec)
+        if model_present(spec):
+            continue
+        origin = Path(source) / spec[2] / destination.name
+        if not origin.is_file() or origin.stat().st_size != spec[3]:
+            continue  # reported as missing by the caller
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_suffix(destination.suffix + ".part")
+        with partial.open("wb") as file:
+            file.truncate(spec[3])
+        files.append((spec, origin, partial, destination))
+    if not files:
+        return
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=STAGE_STREAMS) as pool:
+        chunks = [
+            [pool.submit(copy_range, origin, partial, offset, min(STAGE_CHUNK, spec[3] - offset))
+             for offset in range(0, spec[3], STAGE_CHUNK)]
+            for spec, origin, partial, _ in files
+        ]
+        try:
+            for (spec, _, partial, destination), futures in zip(files, chunks):
+                for future in futures:
+                    future.result()
+                partial.replace(destination)
+                log(f"staged {destination.name} ({spec[3] / 1e9:.1f} GB, {time.monotonic() - started:.0f}s in)")
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+
+    total, seconds = sum(spec[3] for spec, *_ in files), max(time.monotonic() - started, 1e-6)
+    log(f"staged {total / 1e9:.1f} GB in {seconds:.0f}s ({total / seconds / 1e6:.0f} MB/s)")
+
+
+def prepare_spill_dir():
+    """Set up the folder where ComfyUI keeps a long video's big tensors (character_replace_spill.py), or None.
+
+    CHARACTER_REPLACE_SPILL_DIR="" turns it off. It must be on the container disk: in memory (tmpfs) it saves nothing.
+    """
+    configured = os.environ.get("CHARACTER_REPLACE_SPILL_DIR", "/opt/character-replace-spill")
+    if not configured:
+        log("video frames stay in memory (CHARACTER_REPLACE_SPILL_DIR is empty)")
+        return None
+    folder = Path(configured)
+    folder.mkdir(parents=True, exist_ok=True)
+    if filesystem_type(folder) == "tmpfs":
+        log(f"video frames stay in memory: {folder} is itself in memory (tmpfs)")
+        return None
+    # Spill files are unlinked as soon as they are made; anything left is from an older build.
+    for leftover in folder.glob("spill-*"):
+        leftover.unlink(missing_ok=True)
+    log(f"long videos are kept on disk in {folder} ({shutil.disk_usage(folder).free / 1e9:.0f} GB free)")
+    return folder
+
+
 def download_models():
     with ThreadPoolExecutor(max_workers=4) as pool:
         for future in [pool.submit(fetch_model, spec) for spec in MODELS]:
@@ -310,10 +551,18 @@ def run_serverless():
     password = os.environ.get("OPENJUTSU_PASSWORD")
     if not password:
         raise RuntimeError("Set OPENJUTSU_PASSWORD in the Serverless endpoint.")
+    volume = os.environ.get("MODEL_VOLUME_DIR")
+    if volume:
+        stage_models(volume)
     missing = [str(model_path(spec)) for spec in MODELS if not model_present(spec)]
     if missing:
         raise RuntimeError("Model files are missing or incomplete. Populate the model volume: "
                            + ", ".join(missing))
+    spill = prepare_spill_dir()
+    if spill is None:
+        os.environ.pop("CHARACTER_REPLACE_SPILL_DIR", None)
+    else:
+        os.environ["CHARACTER_REPLACE_SPILL_DIR"] = str(spill)
 
     signal.signal(signal.SIGTERM, terminate)
     with ExitStack() as cleanup:

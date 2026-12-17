@@ -63,7 +63,7 @@ async function query(sql, values) {
   if (sql.includes("INSERT INTO character_jobs")) {
     assert.match(sql, /'submitting'/);
     assert.equal(heldReview, false, "The old review row must be closed before claiming the new job.");
-    jobs.set(values[8], { public_id: values[8], owner_id: values[7], provider_id: values[9], status: "submitting", updated_at: new Date() });
+    jobs.set(values[9], { public_id: values[9], owner_id: values[8], provider_id: values[10], start_seconds: values[5], status: "submitting", updated_at: new Date() });
     return { rows: [{ id: 100 + jobs.size }] };
   }
   if (sql.includes("UPDATE beta_accounts SET credits = credits - $2")) credits -= values[1];
@@ -153,8 +153,8 @@ test("submits a new job directly and does not resubmit a duplicate request", asy
     const payload = JSON.parse(options.body);
     assert.deepEqual(payload.input, {
       video_path: `${prefix}/source.mp4`, image_path: `${prefix}/reference.jpg`,
-      role: "A traveler", resolution: "768p", duration_seconds: 6,
-      seed: queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[6],
+      role: "A traveler", resolution: "768p", duration_seconds: 6, start_seconds: 0,
+      seed: queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[7],
     });
     assert.equal(new URL(payload.webhook).searchParams.get("job"), publicId);
     return Response.json({ id: "render-123", status: "IN_QUEUE" });
@@ -223,22 +223,42 @@ test("charges partial duration blocks and resolution multipliers", async t => {
   const response = await submitJob(submitRequest(publicId, { resolution: "1080p", durationSeconds: 10 }));
   assert.equal(response.status, 202);
   assert.equal(credits, 6);
-  assert.equal(queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[5], 6);
+  assert.equal(queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[6], 6);
   assert.equal(queries.find(q => q.sql.includes("INSERT INTO credit_events")).values[2], -6);
 });
 
-test("reserves all credits for a full-length context-loop render", async t => {
+test("renders the picked part from point A and reserves all its credits", async t => {
   startTest(t);
-  credits = 150;
-  t.mock.method(globalThis, "fetch", async () => Response.json({ id: "render-long", status: "IN_QUEUE" }));
+  credits = 15;
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    const { input } = JSON.parse(options.body);
+    assert.equal(input.start_seconds, 120);
+    assert.equal(input.duration_seconds, 30);
+    return Response.json({ id: "render-long", status: "IN_QUEUE" });
+  });
   const response = await submitJob(submitRequest(publicId, {
     resolution: "1080p",
-    durationSeconds: 300,
+    durationSeconds: 30,
+    startSeconds: 120,
   }));
   assert.equal(response.status, 202);
   assert.equal(credits, 0);
-  assert.equal(queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[4], 300);
-  assert.equal(queries.find(q => q.sql.includes("INSERT INTO character_jobs")).values[5], 150);
+  const insert = queries.find(q => q.sql.includes("INSERT INTO character_jobs"));
+  assert.deepEqual(insert.values.slice(4, 7), [30, 120, 15]);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("a part longer than 30 seconds or past five minutes is refused before any charge", async t => {
+  startTest(t);
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    throw new Error("Unexpected provider request");
+  });
+  for (const part of [{ durationSeconds: 31 }, { durationSeconds: 300 }, { startSeconds: 280, durationSeconds: 30 },
+    { startSeconds: -1 }, { startSeconds: 1.5 }, { startSeconds: "10" }]) {
+    await assert.rejects(submitJob(submitRequest(publicId, part)), { status: 400 });
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal(queries.some(q => q.sql.includes("INSERT INTO character_jobs")), false);
 });
 
 test("rejects a charge that exceeds the available balance", async t => {
@@ -482,7 +502,7 @@ test("picked people are stored with the job and sent to the renderer", async t =
   const response = await submitJob(submitRequest(publicId, { role: "", targets, onlyPerson: true }));
   assert.equal(response.status, 202);
   const insert = queries.find(q => q.sql.includes("INSERT INTO character_jobs"));
-  assert.deepEqual(JSON.parse(insert.values[10]), targets);
+  assert.deepEqual(JSON.parse(insert.values[11]), targets);
   assert.equal(fetch.mock.callCount(), 1);
 });
 

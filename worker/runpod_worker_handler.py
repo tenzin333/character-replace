@@ -12,15 +12,25 @@ from .media import open_private_media
 from .moderation import screen_video
 from .openjutsu_client import OpenJutsuClient
 from .render import (
-    JobFailed, stage_inputs, submit_people_analysis, submit_render,
+    MAX_OUTPUT_DURATION_SECONDS, MAX_VIDEO_DURATION_SECONDS, JobFailed, fit_source_video, stage_inputs, submit_people_analysis, submit_render,
     wait_for_people_analysis, wait_for_result,
 )
-from .render_strategy import (
-    StrategySelectionFailed, confirmed_render_strategy, select_render_strategy,
-)
-from .target_selection import comfy_temp_directory, restore_selection, save_selection
+from .memory import MemoryLog
+from .render_strategy import RenderStrategy, StrategySelectionFailed, select_render_strategy
+from .target_selection import comfy_temp_directory, parse_targets, picked_render_strategy, tracks_shape
 
-PHASES = {None, "analyze", "render"}
+
+def log_analysis(analysis):
+    """What the analysis held in memory: tracks cost about frames x tracks x 127 KB until the render starts."""
+    people = analysis.get("people")
+    line = f"People analysis: {analysis.get('frames')} frames, {len(people) if isinstance(people, list) else 0} appearances"
+    if analysis.get("tracks"):
+        try:
+            frames, tracks, height, columns = tracks_shape(analysis, comfy_temp_directory())
+            line += f", {tracks} tracks ({frames * tracks * height * columns / 1e9:.1f} GB of masks)"
+        except (JobFailed, KeyError):
+            line += ", tracks file unreadable"
+    print(line, flush=True)
 
 
 def handler(job):
@@ -58,22 +68,26 @@ def handler(job):
         raise JobFailed("Character direction must be text of up to 1000 characters.")
     if resolution not in {"480p", "576p", "736p", "768p", "1080p"}:
         raise JobFailed("Choose a supported output resolution.")
-    if type(duration_seconds) is not int or not 3 <= duration_seconds <= 300:
-        raise JobFailed("Choose an output duration between 3 and 300 seconds.")
-    phase = inputs.get("phase")
-    if phase not in PHASES:
-        raise JobFailed("Unknown job phase.")
-    appearance_ids = inputs.get("appearance_ids")
-    if phase == "render" and (
-        not isinstance(appearance_ids, list) or not 1 <= len(appearance_ids) <= 60
-        or any(type(value) is not int for value in appearance_ids)
-    ):
-        raise JobFailed("Choose at least one person to replace.")
+    if type(duration_seconds) is not int or not 3 <= duration_seconds <= MAX_OUTPUT_DURATION_SECONDS:
+        raise JobFailed(f"Choose a part between 3 and {MAX_OUTPUT_DURATION_SECONDS} seconds long.")
+    # Point A of the part the user picked; the targets' times count from it.
+    start_seconds = inputs.get("start_seconds", 0)
+    if type(start_seconds) is not int or not 0 <= start_seconds <= MAX_VIDEO_DURATION_SECONDS - 3:
+        raise JobFailed("Choose a valid start for the part of the video.")
+    # People the user picked in the browser; without them the role description chooses.
+    targets = parse_targets(inputs.get("targets"), duration_seconds)
+    # The browser saw the one picked person and no one else, so the analysis would only confirm a simple render.
+    # ANALYZE_SOLE_PERSON=1 on the endpoint runs it anyway.
+    sole_person = (
+        inputs.get("only_person") is True and targets is not None and len(targets) == 1
+        and os.environ.get("ANALYZE_SOLE_PERSON") != "1"
+    )
     # Both OpenJutsu role matchers use a 200 UTF-16 code-unit limit.
     role = " ".join(role.split())
     role = role.encode("utf-16-le")[:400].decode("utf-16-le", errors="ignore")
 
     with (
+        MemoryLog(),
         TemporaryDirectory(prefix="character-replace-") as folder,
         open_private_media() as media,
         OpenJutsuClient(
@@ -92,26 +106,20 @@ def handler(job):
             "duration_seconds": duration_seconds,
         }
         stage_inputs(media, root, render_inputs)
-        if phase == "render":
-            # The user already chose from a stored analysis: render exactly that selection.
-            analysis, restored = restore_selection(media, root, prefix, comfy_temp_directory())
-            try:
-                decision = confirmed_render_strategy(analysis, appearance_ids)
-            except StrategySelectionFailed as exc:
-                restored.unlink(missing_ok=True)
-                print("Render skipped:", public_id, "-", str(exc))
-                return {"failure_code": "target_unconfirmed"}
+        # The analysis and the render then work on just the picked part, from its start, at a size they need.
+        render_inputs["video_path"] = fit_source_video(root, {**render_inputs, "start_seconds": start_seconds})
+        if sole_person:
+            decision = RenderStrategy("simple", "the browser saw only the picked person")
         else:
             analysis_id = submit_people_analysis(client, root, render_inputs)
             print("Submitted people analysis with provider ID:", analysis_id)
             analysis = wait_for_people_analysis(client, analysis_id, 3)
-            restored = None
+            log_analysis(analysis)
             try:
-                if phase == "analyze":
-                    candidates = save_selection(media, root, prefix, analysis, comfy_temp_directory())
-                    print("People analysis saved for review:", public_id, len(candidates), "candidates")
-                    return {"analysis_path": f"{prefix}/analysis.json", "candidates": candidates}
-                decision = select_render_strategy(analysis)
+                if targets:
+                    decision = picked_render_strategy(analysis, targets, comfy_temp_directory())
+                else:
+                    decision = select_render_strategy(analysis)
             except StrategySelectionFailed as exc:
                 print("Render skipped:", public_id, "-", str(exc))
                 return {"failure_code": "target_unconfirmed"}
@@ -121,16 +129,12 @@ def handler(job):
             "labels": decision.labels,
         }
         print("Selected render mode:", decision.mode, "-", decision.reason)
-        try:
-            provider_id = submit_render(client, root, render_inputs)
-            print("Submitted render with provider ID:", provider_id)
-            result = wait_for_result(
-                client, root, public_id, provider_id, 3,
-                expected_duration=duration_seconds,
-            )
-        finally:
-            if restored is not None:
-                restored.unlink(missing_ok=True)
+        provider_id = submit_render(client, root, render_inputs)
+        print("Submitted render with provider ID:", provider_id)
+        result = wait_for_result(
+            client, root, public_id, provider_id, 3,
+            expected_duration=duration_seconds,
+        )
         verdict = screen_video(root / result)
         result_key = f"{prefix}/result.mp4"
         media.upload_video(result_key, root / result, overwrite=False)

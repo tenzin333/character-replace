@@ -6,7 +6,8 @@ import { scanPeople, type ScanResult } from "./people-scan";
 
 type Props = {
   video: File | null;
-  /** Only people seen in the part of the video that will be rendered are listed. */
+  /** The part of the video that will be rendered: only people seen in it are listed, with times counted from its start. */
+  startSeconds: number;
   durationSeconds: number;
   disabled: boolean;
   /** The chosen people's hints, or null when nobody is chosen or the scan is unavailable. */
@@ -22,12 +23,15 @@ type Scan =
   | ({ state: "done" } & ScanResult)
   | { state: "failed"; message: string };
 
+// The part is scanned again once its handles stop moving for this long.
+const RESCAN_DELAY_MS = 600;
+
 function timecode(value: number) {
   const seconds = Math.floor(value);
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-export function PeoplePicker({ video, durationSeconds, disabled, onChange }: Props) {
+export function PeoplePicker({ video, startSeconds, durationSeconds, disabled, onChange }: Props) {
   const [scan, setScan] = useState<Scan>({ state: "idle" });
   const [selected, setSelected] = useState<number[]>([]);
   const [attempt, setAttempt] = useState(0);
@@ -37,14 +41,16 @@ export function PeoplePicker({ video, durationSeconds, disabled, onChange }: Pro
     if (!video) { setScan({ state: "idle" }); return; }
     const controller = new AbortController();
     setScan({ state: "scanning", progress: 0 });
-    scanPeople(video, progress => setScan({ state: "scanning", progress }), controller.signal)
-      .then(result => setScan({ state: "done", ...result }))
-      .catch(error => {
-        if (controller.signal.aborted) return;
-        setScan({ state: "failed", message: error instanceof Error ? error.message : "People detection is unavailable." });
-      });
-    return () => controller.abort();
-  }, [video, attempt]);
+    const timer = setTimeout(() => {
+      scanPeople(video, { start: startSeconds, length: durationSeconds }, progress => setScan({ state: "scanning", progress }), controller.signal)
+        .then(result => setScan({ state: "done", ...result }))
+        .catch(error => {
+          if (controller.signal.aborted) return;
+          setScan({ state: "failed", message: error instanceof Error ? error.message : "People detection is unavailable." });
+        });
+    }, RESCAN_DELAY_MS);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [video, attempt, startSeconds, durationSeconds]);
 
   const people = scan.state === "done" ? scan.people.filter(person => person.firstSeconds <= durationSeconds) : [];
   const chosen = people.filter(person => selected.includes(person.id));
@@ -72,9 +78,9 @@ export function PeoplePicker({ video, durationSeconds, disabled, onChange }: Pro
   return <div className="candidate-grid" role="group" aria-label="People found in the video">
     {people.map((person, index) =>
       <label key={person.id}>
-        <img src={person.thumbnail} alt={`Person ${index + 1}, first seen at ${timecode(person.firstSeconds)}`} />
+        <img src={person.thumbnail} alt={`Person ${index + 1}, first seen at ${timecode(startSeconds + person.firstSeconds)}`} />
         <span><input type="checkbox" checked={selected.includes(person.id)} disabled={disabled} onChange={() => toggle(person.id)} />
-          Person {index + 1} · {timecode(person.firstSeconds)}–{timecode(Math.min(person.lastSeconds, durationSeconds))}</span>
+          Person {index + 1} · {timecode(startSeconds + person.firstSeconds)}–{timecode(startSeconds + Math.min(person.lastSeconds, durationSeconds))}</span>
       </label>)}
   </div>;
 }

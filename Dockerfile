@@ -3,14 +3,14 @@ FROM runpod/comfyui:2.5.0-comfyuiv0.45.0-cuda13.2
 WORKDIR /app
 ENV COMFYUI_DIR=/opt/comfyui-baked \
     OPENJUTSU_DIR=/opt/openjutsu \
-    COMFY_MODELS_DIR=/tmp/character-replace-models \
+    COMFY_MODELS_DIR=/opt/character-replace-models \
     RUNPOD_HANDLER_PYTHON=/opt/handler-venv/bin/python
 
 RUN python3.12 -m venv --system-site-packages /opt/comfy-venv \
     && python3.12 -m venv /opt/handler-venv \
     && command -v ffprobe
 
-COPY scripts/runpod_bootstrap.py ./scripts/runpod_bootstrap.py
+COPY scripts/runpod_bootstrap.py scripts/character_replace_spill.py ./scripts/
 RUN test -f "$COMFYUI_DIR/main.py" \
     && PIP_CONSTRAINT=/opt/comfyui-runtime-constraints.txt \
        /opt/comfy-venv/bin/python ./scripts/runpod_bootstrap.py --install-only
@@ -20,7 +20,9 @@ RUN /opt/handler-venv/bin/python -m pip install --no-cache-dir -r requirements.t
 
 COPY scripts/start-serverless.sh ./scripts/start-serverless.sh
 COPY worker/ ./worker/
-RUN chmod +x ./scripts/start-serverless.sh
+# Strip Windows line endings: a checkout on Windows can add them, and sh then fails to start.
+RUN sed -i 's/\r$//' ./scripts/start-serverless.sh \
+    && chmod +x ./scripts/start-serverless.sh
 
-ENTRYPOINT ["/app/scripts/start-serverless.sh"]
+ENTRYPOINT ["/bin/bash", "/app/scripts/start-serverless.sh"]
 CMD ["--serverless"]

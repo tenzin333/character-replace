@@ -4,7 +4,7 @@ Character Replace is an AI character-replacement studio. Upload a source video a
 
 ## What it does
 
-- Analyzes the selected video section, shows each detected person, and lets the user choose who to replace before rendering only those appearances. Credits stay reserved while the user chooses and are returned if no one is chosen within 24 hours.
+- Finds the people in the source video in the user's browser, before anything is uploaded, and lists them for the user to tick. The render replaces only the ticked people. Without a pick, a written description chooses the person.
 - Lets users choose output length and resolution, then preview and download completed videos from their private workspace.
 - Warns about common English profanity and explicit terms in prompts. Generated videos are screened for possible explicit nudity using sampled frames. Users can appeal a moderation hold from History. Admins are exempt from these warnings and holds on their own jobs.
 

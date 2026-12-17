@@ -1,13 +1,17 @@
 "use client";
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, MIN_VIDEO_DURATION_SECONDS, movePart } from "../lib/job-limits";
 import { Icon } from "./icons";
 
 const formats = {
   video: { label: "Source video", accept: ".mp4,.mov", extensions: ["mp4", "mov"], limit: 25, hint: "MP4 or MOV · up to 5 min and 25 MB" },
   image: { label: "Reference image", accept: ".jpg,.jpeg,.png,.webp", extensions: ["jpg", "jpeg", "png", "webp"], limit: 8, hint: "JPG, PNG or WebP · up to 8 MB" },
 };
-const MAX_VIDEO_DURATION_SECONDS = 5 * 60;
+
+function timecode(value: number) {
+  return Math.floor(value / 60) + ":" + String(value % 60).padStart(2, "0");
+}
 
 function videoDuration(file: File) {
   return new Promise<number>((resolve, reject) => {
@@ -33,14 +37,15 @@ function videoDuration(file: File) {
   });
 }
 
-export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, selectedDuration, onDurationChange }: {
+export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, part, onPartChange }: {
   kind: keyof typeof formats;
   file: File | null;
   onChange: (file: File | null, durationSeconds?: number) => void;
   disabled: boolean;
   sourceDuration?: number;
-  selectedDuration?: number;
-  onDurationChange?: (durationSeconds: number) => void;
+  /** The part of the video to render: from A (start) for duration seconds. */
+  part?: { start: number; duration: number };
+  onPartChange?: (part: { start: number; duration: number }) => void;
 }) {
   const props = formats[kind];
   const input = useRef<HTMLInputElement>(null);
@@ -80,7 +85,7 @@ export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, se
     setError("");
     try {
       const duration = await videoDuration(candidate);
-      if (duration > MAX_VIDEO_DURATION_SECONDS) {
+      if (duration > MAX_SOURCE_DURATION_SECONDS) {
         setError("Choose a source video that is 5 minutes or shorter.");
       } else if (duration < 3) {
         setError("Choose a source video that is at least 3 seconds long.");
@@ -94,13 +99,16 @@ export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, se
     }
   }
 
-  const durationLimit = sourceDuration
-    ? Math.max(3, Math.min(300, Math.floor(sourceDuration)))
-    : 300;
-  function changeDuration(value: number) {
-    const next = Math.max(3, Math.min(durationLimit, value));
-    onDurationChange?.(next);
-    if (videoPreview.current) videoPreview.current.currentTime = Math.min(next, videoPreview.current.duration || next);
+  const total = sourceDuration
+    ? Math.max(MIN_VIDEO_DURATION_SECONDS, Math.min(MAX_SOURCE_DURATION_SECONDS, Math.floor(sourceDuration)))
+    : MAX_SOURCE_DURATION_SECONDS;
+  function movePoint(handle: "start" | "end", value: number) {
+    if (!part) return;
+    const next = movePart(handle, value, part.start, part.duration, total);
+    onPartChange?.(next);
+    // Show the frame at the handle that moved.
+    const at = handle === "start" ? next.start : next.start + next.duration;
+    if (videoPreview.current) videoPreview.current.currentTime = Math.min(at, videoPreview.current.duration || at);
   }
 
   return <div className="media-field" role="group" aria-labelledby={`${kind}-label`} aria-busy={validating}>
@@ -121,15 +129,20 @@ export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, se
             : <img src={preview} alt="Selected reference preview" onError={() => setPreviewFailed(true)} />)}
           {previewFailed && <div className="preview-note"><Icon name={kind} size={24} /><span>Preview unavailable in this browser</span></div>}
         </div>
-        {kind === "video" && sourceDuration && selectedDuration && onDurationChange && <div className="clip-trimmer">
-          <div className="trim-header"><span>Clip length</span><strong>{selectedDuration} sec</strong></div>
-          <div className="trim-track" style={{ "--selected-percent": `${selectedDuration / durationLimit * 100}%` } as CSSProperties}>
-            <input type="range" min="3" max={durationLimit} step="1" value={selectedDuration}
-              disabled={disabled} aria-label="Output clip duration in seconds"
-              onChange={event => changeDuration(Number(event.currentTarget.value))} />
+        {kind === "video" && sourceDuration && part && onPartChange && <div className="clip-trimmer">
+          <div className="trim-header"><span>Part to use · {timecode(part.start)} – {timecode(part.start + part.duration)}</span><strong>{part.duration} sec</strong></div>
+          <div className="trim-track range-pair" style={{
+            "--start-percent": `${part.start / total * 100}%`, "--end-percent": `${(part.start + part.duration) / total * 100}%`,
+          } as CSSProperties}>
+            <input type="range" min="0" max={total} step="1" value={part.start}
+              disabled={disabled} aria-label="Start of the part (point A), in seconds"
+              onChange={event => movePoint("start", Number(event.currentTarget.value))} />
+            <input type="range" min="0" max={total} step="1" value={part.start + part.duration}
+              disabled={disabled} aria-label="End of the part (point B), in seconds"
+              onChange={event => movePoint("end", Number(event.currentTarget.value))} />
           </div>
-          <div className="trim-scale"><span>0 sec</span><span>{durationLimit} sec available</span></div>
-          <small>The output uses the first {selectedDuration} seconds of this preview. Long clips are generated in context-linked 15-second chunks.</small>
+          <div className="trim-scale"><span>0:00</span><span>{timecode(total)}</span></div>
+          <small>Drag A and B to choose the part to swap, up to {MAX_OUTPUT_DURATION_SECONDS} seconds. Only that part is generated.</small>
         </div>}
         <div className="file-bar">
           <div className="file-info"><strong title={file.name}>{file.name}</strong><small>{(file.size / 1024 ** 2).toFixed(1)} MB</small></div>

@@ -9,6 +9,63 @@ from scripts import runpod_bootstrap as bootstrap
 
 
 class RunpodBootstrapTests(unittest.TestCase):
+    def test_memory_patches_apply_once_and_refuse_changed_upstream_code(self):
+        files = {}
+        for relative, original, replacement in bootstrap.MEMORY_PATCHES:
+            files.setdefault(relative, []).append((original, replacement))
+        with TemporaryDirectory() as root:
+            for relative, patches in files.items():
+                path = Path(root, relative)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("before\n" + "middle\n".join(o for o, _ in patches) + "after\n", encoding="utf-8")
+            bootstrap.patch_memory_spikes(root)
+            patched = {relative: Path(root, relative).read_text(encoding="utf-8") for relative in files}
+            bootstrap.patch_memory_spikes(root)
+            for relative, patches in files.items():
+                self.assertEqual(patched[relative], "before\n" + "middle\n".join(r for _, r in patches) + "after\n")
+                self.assertEqual(Path(root, relative).read_text(encoding="utf-8"), patched[relative])
+            # The patched nodes import the spill helper from ComfyUI's folder.
+            self.assertEqual(Path(root, "character_replace_spill.py").read_bytes(), bootstrap.SPILL_MODULE.read_bytes())
+            relative = bootstrap.MEMORY_PATCHES[0][0]
+            Path(root, relative).write_text("rewritten upstream\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "memory patch needs updating"):
+                bootstrap.patch_memory_spikes(root)
+
+    def test_upgrades_a_tracker_patched_by_an_earlier_build(self):
+        relative, _, replacement = bootstrap.MEMORY_PATCHES[0]
+        files = {}
+        for other, original, _ in bootstrap.MEMORY_PATCHES[1:]:
+            files.setdefault(other, []).append(original)
+        with TemporaryDirectory() as root:
+            for other, originals in files.items():
+                path = Path(root, other)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("middle\n".join(originals), encoding="utf-8")
+            path = Path(root, relative)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("before\n" + bootstrap.EARLIER_PATCHES[relative][0] + "after\n", encoding="utf-8")
+            bootstrap.patch_memory_spikes(root)
+            self.assertEqual(path.read_text(encoding="utf-8"), "before\n" + replacement + "after\n")
+
+    def test_spill_dir_is_made_on_disk_and_cleared(self):
+        with TemporaryDirectory() as root:
+            folder = Path(root, "spill")
+            folder.mkdir()
+            Path(folder, "spill-old").write_bytes(b"x")
+            with (
+                patch.dict(os.environ, {"CHARACTER_REPLACE_SPILL_DIR": str(folder)}),
+                patch.object(bootstrap, "filesystem_type", return_value="overlay"),
+            ):
+                self.assertEqual(bootstrap.prepare_spill_dir(), folder)
+            self.assertEqual(list(folder.iterdir()), [])
+            with (
+                patch.dict(os.environ, {"CHARACTER_REPLACE_SPILL_DIR": str(folder)}),
+                patch.object(bootstrap, "filesystem_type", return_value="tmpfs"),
+            ):
+                self.assertIsNone(bootstrap.prepare_spill_dir())
+            with patch.dict(os.environ, {"CHARACTER_REPLACE_SPILL_DIR": ""}):
+                self.assertIsNone(bootstrap.prepare_spill_dir())
+
     def test_build_mode_does_not_require_runtime_settings_or_start_services(self):
         with (
             patch.object(bootstrap, "install_system_tools") as tools,
@@ -51,11 +108,14 @@ class RunpodBootstrapTests(unittest.TestCase):
                 patch.object(bootstrap, "MODEL_DIR", models),
                 patch.object(bootstrap, "MODELS", (("repo", "vae/test.safetensors", "vae", 4, ""),)),
                 patch.object(bootstrap.signal, "signal"),
+                patch.object(bootstrap, "prepare_spill_dir", return_value=Path("/spill")),
                 patch.object(bootstrap, "start_services") as services,
                 patch.object(bootstrap, "start") as handler,
             ):
                 def start_handler(command, *, env, cleanup):
                     services.assert_called_once()
+                    # ComfyUI inherits the environment, so the patched nodes find the spill folder.
+                    self.assertEqual(os.environ["CHARACTER_REPLACE_SPILL_DIR"], str(Path("/spill")))
                     self.assertIs(services.call_args.kwargs["cleanup"], cleanup)
                     config = services.call_args.kwargs["model_config"]
                     self.assertEqual(json.loads(config.read_text()), {
@@ -84,3 +144,62 @@ class RunpodBootstrapTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "test.safetensors"):
                 bootstrap.main(["--serverless"])
         services.assert_not_called()
+
+    def test_serverless_stages_only_the_listed_models_from_the_volume(self):
+        with TemporaryDirectory() as volume, TemporaryDirectory() as models_dir:
+            Path(volume, "vae").mkdir()
+            Path(volume, "vae", "test.safetensors").write_bytes(b"1234")
+            Path(volume, "vae", "unused.safetensors").write_bytes(b"spare weights")
+            Path(volume, "loras").mkdir()
+            Path(volume, "loras", "short.safetensors").write_bytes(b"12")  # incomplete on the volume
+            with (
+                patch.dict(os.environ, {"OPENJUTSU_PASSWORD": "test-password", "MODEL_VOLUME_DIR": volume}),
+                patch.object(bootstrap, "MODEL_DIR", Path(models_dir)),
+                patch.object(bootstrap, "MODELS", (
+                    ("repo", "vae/test.safetensors", "vae", 4, ""),
+                    ("repo", "loras/short.safetensors", "loras", 3, ""),
+                )),
+                patch.object(bootstrap, "filesystem_type", return_value="overlay"),
+                patch.object(bootstrap, "start_services") as services,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "short.safetensors"):
+                    bootstrap.main(["--serverless"])
+            self.assertEqual(Path(models_dir, "vae", "test.safetensors").read_bytes(), b"1234")
+            self.assertFalse(Path(models_dir, "vae", "unused.safetensors").exists())
+            self.assertFalse(Path(models_dir, "loras").exists())
+        services.assert_not_called()
+
+    def test_stages_large_files_in_parallel_chunks_byte_for_byte(self):
+        weights = os.urandom(1000)
+        with TemporaryDirectory() as volume, TemporaryDirectory() as models_dir:
+            Path(volume, "vae").mkdir()
+            Path(volume, "vae", "big.safetensors").write_bytes(weights)
+            Path(volume, "vae", "small.safetensors").write_bytes(weights[:5])
+            with (
+                patch.object(bootstrap, "MODEL_DIR", Path(models_dir)),
+                patch.object(bootstrap, "MODELS", (
+                    ("repo", "vae/big.safetensors", "vae", 1000, ""),
+                    ("repo", "vae/small.safetensors", "vae", 5, ""),
+                )),
+                patch.object(bootstrap, "filesystem_type", return_value="overlay"),
+                patch.object(bootstrap, "STAGE_CHUNK", 64),
+                patch.object(bootstrap, "STAGE_BUFFER", 10),
+                patch.object(bootstrap, "STAGE_STREAMS", 4),
+            ):
+                bootstrap.stage_models(volume)
+            self.assertEqual(Path(models_dir, "vae", "big.safetensors").read_bytes(), weights)
+            self.assertEqual(Path(models_dir, "vae", "small.safetensors").read_bytes(), weights[:5])
+            self.assertEqual(list(Path(models_dir, "vae").glob("*.part")), [])
+
+    def test_refuses_to_stage_models_into_memory(self):
+        with patch.object(bootstrap, "filesystem_type", return_value="tmpfs"):
+            with self.assertRaisesRegex(RuntimeError, "tmpfs"):
+                bootstrap.stage_models("/volume")
+
+    def test_filesystem_type_picks_the_closest_mount(self):
+        mounts = "overlay / overlay rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sda1 /tmpdata ext4 rw 0 0\n"
+        with patch.object(bootstrap.Path, "read_text", return_value=mounts), \
+                patch.object(bootstrap.Path, "resolve", lambda self: self):
+            self.assertEqual(bootstrap.filesystem_type("/tmp/models"), "tmpfs")
+            self.assertEqual(bootstrap.filesystem_type("/tmpdata/models"), "ext4")
+            self.assertEqual(bootstrap.filesystem_type("/opt/models"), "overlay")
