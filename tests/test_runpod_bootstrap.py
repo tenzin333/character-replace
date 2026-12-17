@@ -42,6 +42,23 @@ class RunpodBootstrapTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "memory patch needs updating"):
                 bootstrap.patch_memory_spikes(root)
 
+    def test_prompt_patches_apply_once_and_refuse_changed_upstream_code(self):
+        relative = bootstrap.PROMPT_PATCHES[0][0]
+        self.assertTrue(all(path == relative for path, _, _ in bootstrap.PROMPT_PATCHES))
+        with TemporaryDirectory() as root:
+            path = Path(root, relative)
+            path.parent.mkdir(parents=True)
+            path.write_text("before\n" + "middle\n".join(o for _, o, _ in bootstrap.PROMPT_PATCHES) + "after\n", encoding="utf-8")
+            bootstrap.patch_prompts(root)
+            patched = path.read_text(encoding="utf-8")
+            self.assertEqual(patched, "before\n" + "middle\n".join(r for _, _, r in bootstrap.PROMPT_PATCHES) + "after\n")
+            self.assertNotIn("Live-action", patched)
+            bootstrap.patch_prompts(root)
+            self.assertEqual(path.read_text(encoding="utf-8"), patched)
+            path.write_text("rewritten upstream\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "prompt patch needs updating"):
+                bootstrap.patch_prompts(root)
+
     def test_upgrades_a_tracker_patched_by_an_earlier_build(self):
         relative, _, replacement = bootstrap.MEMORY_PATCHES[0]
         files = {}
@@ -201,6 +218,39 @@ class RunpodBootstrapTests(unittest.TestCase):
             self.assertEqual(Path(models_dir, "vae", "big.safetensors").read_bytes(), weights)
             self.assertEqual(Path(models_dir, "vae", "small.safetensors").read_bytes(), weights[:5])
             self.assertEqual(list(Path(models_dir, "vae").glob("*.part")), [])
+
+    def test_a_chunk_whose_read_fails_is_copied_again(self):
+        weights = os.urandom(1000)
+        real_copy = bootstrap.copy_range
+        failures = []
+
+        def flaky(origin, partial, offset, length):
+            if offset == 128 and not failures:
+                failures.append(offset)
+                raise OSError(12, "Cannot allocate memory")
+            return real_copy(origin, partial, offset, length)
+
+        with TemporaryDirectory() as volume, TemporaryDirectory() as models_dir:
+            Path(volume, "vae").mkdir()
+            Path(volume, "vae", "big.safetensors").write_bytes(weights)
+            with (
+                patch.object(bootstrap, "MODEL_DIR", Path(models_dir)),
+                patch.object(bootstrap, "MODELS", (("repo", "vae/big.safetensors", "vae", 1000, ""),)),
+                patch.object(bootstrap, "filesystem_type", return_value="overlay"),
+                patch.object(bootstrap, "STAGE_CHUNK", 64),
+                patch.object(bootstrap, "copy_range", side_effect=flaky),
+                patch.object(bootstrap.time, "sleep") as sleep,
+            ):
+                bootstrap.stage_models(volume)
+            self.assertEqual(failures, [128])
+            sleep.assert_called_once_with(2)
+            self.assertEqual(Path(models_dir, "vae", "big.safetensors").read_bytes(), weights)
+
+        def broken(origin, partial, offset, length):
+            raise OSError(12, "Cannot allocate memory")
+
+        with patch.object(bootstrap, "copy_range", side_effect=broken), self.assertRaises(OSError):
+            bootstrap.copy_range_with_retry("a", "b", 0, 1, sleep=lambda seconds: None)
 
     def test_refuses_to_stage_models_into_memory(self):
         with patch.object(bootstrap, "filesystem_type", return_value="tmpfs"):

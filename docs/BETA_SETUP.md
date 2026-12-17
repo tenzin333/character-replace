@@ -45,12 +45,31 @@ moments the browser saw the person, the worker falls back to the people analysis
 The log line `Picked tracking checks:` shows that agreement. Set
 `PICKED_TRACKING=off` on the endpoint to always use the people analysis.
 
-H3 fails a clip with no one to replace in it, so when the picked people are off
-screen for 4 s or more, the worker renders only the stretches they are in (each
-at least 3 s, as its own render) and splices them back into the original video
-with ffmpeg; the frames without them stay untouched. The log line
-`Rendering only where the picked people are on screen:` lists the stretches. Set
-`SPLIT_RENDERS=off` to always render the whole part in one go.
+The image build also rewords H3's swap prompt (PROMPT_PATCHES in
+`scripts/runpod_bootstrap.py`): upstream describes a real person in live-action
+footage, so with a picture of an animal or a cartoon H3 drew an ordinary person
+wherever the replaced person was tangled with someone. The build fails if the
+pinned node's prompt code ever changes, rather than ship it unpatched.
+
+H3 fails a clip with no one to replace in it. For absences of at least 4 s,
+the worker renders the occupied stretches separately and splices them into
+the original video with ffmpeg.
+
+For a single SAM pick, the worker also starts a fresh render when the person
+emerges alone after close contact. SAM already tracks the other people.
+The node looks for overlapping person boxes in at least 12 of the previous
+48 frames, then 24 solo frames starting on a whole second. A mask held over
+a tracking gap cannot establish that the person is alone. These checks
+estimate visibility. Only the browser sightings check identity.
+
+Each adjacent stretch gets its own reference picture and no generated frames
+from the previous stretch. A second of repeated final frames and masks lets
+H3 round its output length down and lets a two-second ending meet the worker's
+three-second minimum. The splice drops the padding and uses the original
+soundtrack. Separate renders can add GPU time and visible seams. Rebuild the
+worker image to update both the node and handler. The log line
+`Rendering independent stretches:` lists the intervals. Set `SPLIT_RENDERS=off`
+to disable both kinds of split.
 
 ComfyUI holds every source frame in memory as 32-bit floats, so a 140-second
 1080p upload alone fills about 84 GB. Before the people analysis, the worker

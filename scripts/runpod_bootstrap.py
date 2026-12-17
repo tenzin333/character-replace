@@ -125,6 +125,52 @@ MEMORY_PATCHES = (
     ),
 )
 
+# Prompt patches for H3's swap prompt (build_prompt in comfyui-h3-oneclick-swap). Upstream writes it for one real person
+# replacing another: "the person from <Picture 1>", "live-action footage with natural skin tones". With a picture of an
+# animal or a cartoon character, H3 draws the picture where the person is easy to see, but where they are tangled with
+# someone (a tackle, a hug) it falls back on that text and draws an ordinary man, or takes on the look of the person
+# holding them. The wording now fits any picture and holds the look through those moments; for a real person it says
+# the same as before.
+PROMPT_PATCHES = (
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "        lines.append(\"<Subject %d> is the person from <Picture %d>. %sThey replace %s in <Video 1>, in every shot where that person appears. \"\n"
+        "                     \"Their face, hair, body and clothing all come from <Picture %d>.\" % (i, pic, desc + \" \" if desc else \"\", role, pic))\n",
+        "        # character-replace prompt patch: any picture, not only a real person; the description says what it is.\n"
+        "        lines.append(\"<Subject %d> is the one shown in <Picture %d>. %sThey replace %s in <Video 1>, \"\n"
+        "                     \"in every shot where that person appears. Their face, body, shape, surface and clothing all come from <Picture %d>, in its own style.\"\n"
+        "                     % (i, pic, desc + \" \" if desc else \"\", role, pic))\n",
+    ),
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "        \"Live-action footage in the same setting as <Video 1>, with natural skin tones and the source lighting and lens perspective. \"\n",
+        "        # character-replace prompt patch: the replacement keeps its own look (a cartoon stays a cartoon).\n"
+        "        \"Footage in the same setting as <Video 1>, with the source lighting and lens perspective. Each replacement keeps the exact look \"\n"
+        "        \"and style of its picture in every frame and is never drawn as someone else instead. \"\n",
+    ),
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "        lines.append(\"<Subject %d> (all shots): fully_preserved - the referenced facial identity, hair, skin tone and complete outfit remain consistent \"\n",
+        "        # character-replace prompt patch: the look of the picture, not a human face, is what stays.\n"
+        "        lines.append(\"<Subject %d> (all shots): fully_preserved - the look of its picture, face, body, surface and complete outfit, remains consistent \"\n",
+    ),
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "        \"without adding transitions or changing speed.\" % (\", \".join(\"%s is always the person in <Picture %d>\" % (role, pic) for _, role, _, pic in swap),\n",
+        "        \"without adding transitions or changing speed.\" % (\", \".join(\"%s is always the one in <Picture %d>\" % (role, pic) for _, role, _, pic in swap),\n",
+    ),
+    (
+        Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
+        "    for i, role, _, _ in swap:\n"
+        "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n",
+        "    for i, role, _, pic in swap:\n"
+        "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n"
+        "        # character-replace prompt patch: hold the look where the person is hard to see.\n"
+        "        lines.append(\"<Subject %d> keeps the look of <Picture %d> in every frame, also while partly hidden, lying down, tangled with \"\n"
+        "                     \"or held by someone else, and never takes on the look of anyone else in <Video 1>.\" % (i, pic))\n",
+    ),
+)
+
 # What an earlier build wrote in place of a patch's original, for a Pod whose ComfyUI was patched before: the
 # core ComfyUI files are not reset by git like the pinned nodes.
 EARLIER_PATCHES = {
@@ -234,6 +280,7 @@ def install_nodes():
             marker.write_text("ok")
     install_pick_node()
     patch_memory_spikes()
+    patch_prompts()
 
 
 def install_pick_node(comfy=None):
@@ -260,6 +307,20 @@ def patch_memory_spikes(comfy=None):
             raise RuntimeError(f"{relative} changed upstream; the memory patch needs updating")
         path.write_text(source.replace(found[0], replacement), encoding="utf-8")
         log(f"patched {relative} for long-video memory use")
+
+
+def patch_prompts(comfy=None):
+    """Apply PROMPT_PATCHES; fail the build if upstream code no longer matches, rather than ship unpatched."""
+    comfy = Path(comfy or COMFY)
+    for relative, original, replacement in PROMPT_PATCHES:
+        path = comfy / relative
+        source = path.read_text(encoding="utf-8")
+        if replacement in source:
+            continue
+        if source.count(original) != 1:
+            raise RuntimeError(f"{relative} changed upstream; the prompt patch needs updating")
+        path.write_text(source.replace(original, replacement), encoding="utf-8")
+        log(f"patched {relative} for pictures that are not a real person")
 
 
 def build_app():
@@ -404,6 +465,23 @@ def copy_range(origin, partial, offset, length):
         forget_cached(target, offset, length)
 
 
+# A read from the network volume sometimes fails while many streams run at once ("Cannot allocate memory",
+# seen on a busy host): the chunk is copied again after a pause instead of failing the worker.
+STAGE_ATTEMPTS = 4
+
+
+def copy_range_with_retry(origin, partial, offset, length, sleep=None):
+    sleep = sleep or time.sleep
+    for attempt in range(1, STAGE_ATTEMPTS + 1):
+        try:
+            return copy_range(origin, partial, offset, length)
+        except OSError as exc:
+            if attempt == STAGE_ATTEMPTS:
+                raise
+            log(f"copying {Path(origin).name} at {offset / 1e9:.2f} GB failed ({exc}); retry {attempt} of {STAGE_ATTEMPTS - 1}")
+            sleep(2 ** attempt)
+
+
 def stage_models(source):
     """Copy the model files the worker uses, and nothing else, from the model volume to MODEL_DIR.
 
@@ -435,7 +513,7 @@ def stage_models(source):
     started = time.monotonic()
     with ThreadPoolExecutor(max_workers=STAGE_STREAMS) as pool:
         chunks = [
-            [pool.submit(copy_range, origin, partial, offset, min(STAGE_CHUNK, spec[3] - offset))
+            [pool.submit(copy_range_with_retry, origin, partial, offset, min(STAGE_CHUNK, spec[3] - offset))
              for offset in range(0, spec[3], STAGE_CHUNK)]
             for spec, origin, partial, _ in files
         ]

@@ -18,8 +18,8 @@ import comfy.utils
 import folder_paths
 from comfy_extras.nodes_sam3 import SAM3_Detect, SAM3_VideoTrack
 
-from .pick_logic import (FPS, check, fill_gap, gap_around, hint_frame, join_directions, missed_hints, people, pick,
-                         pixel_box, run_anchors, seed_hint)
+from .pick_logic import (FPS, bridge_gaps, check, fill_gap, fresh_starts, gap_around, hint_frame, join_directions, missed_hints, people, pick,
+                         pixel_box, run_anchors, seed_hint, seed_order, slice_masks)
 
 # The frames SAM tracks are scaled to this longest side, as in OpenJutsu's people workflow.
 SAM_SIZE = 1008
@@ -64,13 +64,13 @@ DETECT_INTERVAL = 1
 MAX_RESEEDS = 8
 
 
-def picked_person(track_data, anchors):
+def picked_person(track_data, anchors, visibility):
     """The picked person's packed masks [frames, height, width / 8], or None when SAM 3 found no one."""
     packed = track_data["packed_masks"]
-    return None if packed is None else pick(packed.cpu().numpy(), anchors)
+    return None if packed is None else pick(packed.cpu().numpy(), anchors, visibility)
 
 
-def track_from(model, conditioning, frames, hints, hint, low, high):
+def track_from(model, conditioning, frames, hints, hint, low, high, visibility=None):
     """The picked person over frames [low, high), tracked both ways from the sighting `hint`; None if not found."""
     count, height, width, _ = frames.shape
     start = hint_frame(hint, count)
@@ -82,7 +82,7 @@ def track_from(model, conditioning, frames, hints, hint, low, high):
         (frames[start:high], run_anchors(hints, count, start, start, high, backward=False)),
     )
     runs = []
-    for images, anchors in directions:
+    for index, (images, anchors) in enumerate(directions):
         if images.shape[0] < 2:
             runs.append(None)
             continue
@@ -90,7 +90,10 @@ def track_from(model, conditioning, frames, hints, hint, low, high):
             images, model, initial_mask=mask, conditioning=conditioning,
             detection_threshold=DETECTION_THRESHOLD, max_objects=0, detect_interval=DETECT_INTERVAL,
         ).args[0]
-        runs.append(picked_person(result, anchors))
+        window = None
+        if visibility is not None:
+            window = visibility[low:start + 1][::-1] if index == 0 else visibility[start:high]
+        runs.append(picked_person(result, anchors, window))
         del result
     return join_directions(*runs)
 
@@ -120,10 +123,16 @@ class CharacterReplacePickedTrack:
         frames = scaled(source_frames, SAM_SIZE)
         count, height, width, _ = frames.shape
         tracks, checks = [], []
+        visibility = np.zeros(count, dtype=np.int8) if len(targets) == 1 else None
         for hints in targets:
-            track = track_from(model, conditioning, frames, hints, seed_hint(hints), 0, count)
+            track = None
+            for seed in seed_order(hints):
+                track = track_from(model, conditioning, frames, hints, seed, 0, count, visibility)
+                if track is not None:
+                    break
+                print("SAM 3 found no one inside the picked box at %.1f s; trying another sighting" % seed[0])
             if track is None:
-                raise ValueError("SAM 3 found no one inside the picked box.")
+                raise ValueError("SAM 3 found no one inside the picked boxes.")
             # Where the track missed a sighting (blur, or lost behind someone), start again from the
             # clearest such sighting, over just the gap around it.
             tried = set()
@@ -138,6 +147,7 @@ class CharacterReplacePickedTrack:
                 piece = track_from(model, conditioning, frames, hints, hint, low, high)
                 if piece is not None:
                     track = fill_gap(track, piece, low)
+            track = bridge_gaps(track)
             tracks.append(track)
             checks.append(check(track, hints))
         packed = np.stack(tracks, axis=1)
@@ -149,7 +159,8 @@ class CharacterReplacePickedTrack:
         folder, name, counter, subfolder, _ = folder_paths.get_save_image_path("character_replace_pick", temp)
         summary = "%s_%05d_.json" % (name, counter)
         with open(os.path.join(folder, summary), "w") as stream:
-            json.dump({"frames": count, "tracks": file, "people": people(tracks), "checks": checks}, stream)
+            json.dump({"frames": count, "tracks": file, "people": people(tracks), "checks": checks,
+                       "fresh_starts": fresh_starts(visibility) if visibility is not None else []}, stream)
         return {"ui": {"files": [{"filename": summary, "subfolder": subfolder, "type": "temp"}]}}
 
 
@@ -164,6 +175,7 @@ class CharacterReplaceSliceTracks:
                 "file": ("STRING", {"default": "", "tooltip": "The tracks of the whole part, in ComfyUI's temp folder."}),
                 "start": ("INT", {"default": 0, "min": 0, "tooltip": "The stretch's first frame within the part."}),
             },
+            "optional": {"pad_frames": ("INT", {"default": 0, "min": 0, "max": FPS})},
         }
 
     RETURN_TYPES = ()
@@ -172,7 +184,7 @@ class CharacterReplaceSliceTracks:
     CATEGORY = "conditioning/minimax/context_loop"
     DESCRIPTION = "Cuts saved tracks to one stretch of the video and stamps them for that stretch, so H3 Montage Tracks accepts them."
 
-    def slice(self, source_frames, file, start):
+    def slice(self, source_frames, file, start, pad_frames=0):
         temp = folder_paths.get_temp_directory()
         if not re.fullmatch(r"h3_montage_people_\d+_\.npz", file) or not os.path.isfile(os.path.join(temp, file)):
             raise ValueError("The tracks to slice are gone from ComfyUI's temp folder.")
@@ -180,10 +192,7 @@ class CharacterReplaceSliceTracks:
             packed = data["packed_masks"]
             orig_size = data["orig_size"]
         count = source_frames.shape[0]
-        part = packed[start:start + count]
-        if part.shape[0] < count:
-            # The stretch's video ran a frame or two longer than the tracks: nobody is tracked there.
-            part = np.concatenate([part, np.zeros((count - part.shape[0], *packed.shape[1:]), dtype=packed.dtype)])
+        part = slice_masks(packed, start, count, pad_frames)
         folder, name, counter, _, _ = folder_paths.get_save_image_path("h3_montage_people", temp)
         tracks = "%s_%05d_.npz" % (name, counter)
         np.savez_compressed(os.path.join(folder, tracks), packed_masks=np.ascontiguousarray(part), orig_size=orig_size,

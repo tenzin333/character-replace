@@ -258,6 +258,22 @@ class RunpodWorkerTests(unittest.TestCase):
         split.assert_not_called()
         submit.assert_called_once()
 
+    def test_a_continuous_pick_can_restart_after_contact_unless_splitting_is_disabled(self):
+        tracked = {**self.SAM_TRACKED, "frames": 552, "fresh_starts": [12, 21], "people": [
+            {"track": 0, "start": 0, "end": 552, "role": 1, "pick": 1, "on": [[0, 552]], "area": 0.2}]}
+        for setting in ("on", "off"):
+            with self.subTest(setting=setting), TemporaryDirectory() as temp, patch(
+                "worker.runpod_worker_handler.render_segments", return_value="results/joined.mp4"
+            ) as split:
+                _, submit, _ = self.run_sam_picked(temp, lambda *args: tracked, {"SPLIT_RENDERS": setting},
+                                                   extra={"duration_seconds": 23})
+                if setting == "off":
+                    split.assert_not_called()
+                    submit.assert_called_once()
+                else:
+                    submit.assert_not_called()
+                    self.assertEqual(split.call_args.args[5], [(0, 12), (12, 21), (21, 23)])
+
     def test_a_pick_that_matches_no_tracked_person_returns_credits(self):
         empty_corner = [[1.0, 0.85, 0.0, 0.1, 0.1], [5.0, 0.85, 0.0, 0.1, 0.1]]
         with TemporaryDirectory() as temp:

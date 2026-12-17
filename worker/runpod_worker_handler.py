@@ -128,6 +128,7 @@ def handler(job):
         # The analysis and the render then work on just the picked part, from its start, at a size they need.
         render_inputs["video_path"] = fit_source_video(root, {**render_inputs, "start_seconds": start_seconds})
         decision = None
+        fresh_starts = ()
         if sole_person:
             decision = RenderStrategy("simple", "the browser saw only the picked person")
         elif targets and os.environ.get("COMFYUI_URL") and os.environ.get("PICKED_TRACKING") != "off":
@@ -140,6 +141,8 @@ def handler(job):
                 print("Picked tracking checks:", analysis.get("checks"), flush=True)
                 log_coverage(targets, analysis)
                 decision = picked_track_strategy(analysis)
+                if len(targets) == 1:
+                    fresh_starts = analysis.get("fresh_starts", ())
             except (PickedTrackingFailed, StrategySelectionFailed) as exc:
                 print("Picked tracking fell back to people analysis:", str(exc), flush=True)
         if decision is None:
@@ -161,13 +164,12 @@ def handler(job):
             "labels": decision.labels,
         }
         print("Selected render mode:", decision.mode, "-", decision.reason)
-        # Where the picked people leave the frame for a while, only the stretches they are in are rendered:
-        # H3 refuses a clip with no one to replace, and the frames without them stay as they are anyway.
+        # Skip long absences and reset H3's context when a single pick emerges from close contact.
         pieces = None
         if decision.mode == "montage" and os.environ.get("COMFYUI_URL") and os.environ.get("SPLIT_RENDERS") != "off":
-            pieces = plan_segments(decision.labels, duration_seconds)
+            pieces = plan_segments(decision.labels, duration_seconds, fresh_starts)
         if pieces:
-            print("Rendering only where the picked people are on screen:",
+            print("Rendering independent stretches:",
                   ", ".join(f"{start}-{end} s" for start, end in pieces), flush=True)
             result = render_segments(client, root, public_id, render_inputs, render_inputs["strategy"], pieces,
                                      comfy_temp_directory())

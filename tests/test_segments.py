@@ -23,6 +23,12 @@ class PlanSegmentsTest(unittest.TestCase):
     def test_a_long_absence_splits_the_render_around_it(self):
         self.assertEqual(plan_segments([label(0, 90), label(400, 552)], 23), [(0, 4), (16, 23)])
 
+    def test_fresh_starts_keep_all_frames_and_respect_absences_and_short_parts(self):
+        self.assertEqual(plan_segments([label(0, 552)], 23, [12, 21]), [(0, 12), (12, 21), (21, 23)])
+        self.assertIsNone(plan_segments([label(0, 144)], 6, [1, 5]))
+        self.assertEqual(plan_segments([label(0, 90), label(400, 552)], 23, [12, 21]),
+                         [(0, 4), (16, 21), (21, 23)])
+
     def test_a_person_only_in_the_middle_is_rendered_only_there(self):
         self.assertEqual(plan_segments([label(240, 300)], 23), [(10, 13)])
 
@@ -85,6 +91,42 @@ class RenderSegmentsTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
 class SpliceTest(unittest.TestCase):
+    def test_independent_renders_use_padded_tracks_and_keep_original_timing_and_audio(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "job").mkdir()
+            source = root / "job/source.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=90x160:rate=30:duration=23",
+                            "-f", "lavfi", "-i", "sine=duration=23", "-shortest", str(source)], check=True)
+            inputs = {"video_path": "job/source.mp4", "duration_seconds": 23, "image_path": "job/panda.jpg"}
+            strategy = {"mode": "montage", "tracks": "h3_montage_people_00009_.npz", "labels": (label(0, 552),)}
+            pieces = plan_segments(strategy["labels"], 23, [12, 21])
+
+            def stand_in(client, root, job):
+                # Emulate the pinned H3 clip length grid without loading any models.
+                video = root / job["video_path"]
+                frames = job["duration_seconds"] * 24
+                self.assertEqual(frames_and_size(video)[0], frames)
+                self.assertTrue(has_audio(video))
+                self.assertEqual(job["strategy"]["labels"], (label(0, frames),))
+                self.assertEqual(job["image_path"], inputs["image_path"])
+                rendered = video.with_suffix(".render.mp4")
+                subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-frames:v",
+                                str((frames - 5) // 17 * 17 + 5), str(rendered)], check=True)
+                return rendered.name
+
+            with (
+                patch("worker.segments.run_comfy_workflow", return_value={"tracks": "slice.npz"}) as workflow,
+                patch("worker.segments.submit_render", side_effect=stand_in) as submit,
+                patch("worker.segments.wait_for_result", side_effect=lambda c, r, j, name, *a, **k: f"job/{name}"),
+            ):
+                result = render_segments(None, root, "test", inputs, strategy, pieces, "temp")
+            self.assertEqual([call.args[2]["duration_seconds"] for call in submit.call_args_list], [13, 10, 3])
+            slices = [call.args[0]["2"]["inputs"] for call in workflow.call_args_list]
+            self.assertEqual([(s["start"], s["pad_frames"]) for s in slices], [(0, 24), (288, 24), (504, 24)])
+            self.assertEqual(frames_and_size(root / result), (552, 90, 160, "24/1"))
+            self.assertTrue(has_audio(root / result))
+
     def test_renders_are_laid_over_their_stretches_of_the_original(self):
         with TemporaryDirectory() as folder:
             folder = Path(folder)

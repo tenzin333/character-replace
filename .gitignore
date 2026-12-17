@@ -11,3 +11,4 @@ next-env.d.ts
 /web/.vercel/
 /models/
 /web/*-review*.png
+/video

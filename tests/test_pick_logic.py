@@ -23,6 +23,11 @@ class PickLogicTest(unittest.TestCase):
         self.assertEqual(pick_logic.seed_hint(hints), hints[1])
         self.assertEqual(pick_logic.hint_frame(hints[1], 100), 48)
         self.assertEqual(pick_logic.hint_frame([9.0, 0, 0, 1, 1], 100), 99)
+
+    def test_smaller_sightings_are_tried_when_the_largest_finds_no_one(self):
+        hints = [[0.5, 0.1, 0.1, 0.2, 0.5], [2.0, 0.1, 0.1, 0.4, 0.8], [3.0, 0.1, 0.1, 0.3, 0.3]]
+        self.assertEqual(pick_logic.seed_order(hints), [hints[1], hints[0], hints[2]])
+        self.assertEqual(len(pick_logic.seed_order(hints * 5)), 8)
         self.assertEqual(pick_logic.pixel_box(hints[1], 100, 50), {"x": 5.0, "y": 10.0, "width": 20.0, "height": 80.0})
 
     def test_the_two_directions_join_into_one_track_in_frame_order(self):
@@ -70,6 +75,29 @@ class PickLogicTest(unittest.TestCase):
         np.testing.assert_array_equal(track[20], objects[20, 0])
         self.assertFalse(track[12].any())
 
+    def test_restarts_when_the_pick_is_alone_after_contact_even_with_no_mask_gap(self):
+        frames = 23 * 24
+        # The teammate still overlaps at 19.3 s, then walks away before leaving the frame.
+        objects = self.objects(frames, {0: (0, frames, 2), 1: (8 * 24, 280, 4), 2: (16 * 24, 490, 4)})
+        objects[490:503, 2] = self.objects(13, {0: (0, 13, 11)})[:, 0]
+        visibility = np.zeros(frames, dtype=np.int8)
+        track = pick_logic.pick(objects, visibility=visibility)
+        np.testing.assert_array_equal(track, objects[:, 0])
+        self.assertEqual(pick_logic.fresh_starts(visibility), [12, 21])
+
+    def test_distant_people_brief_crossings_and_missing_masks_do_not_trigger_restarts(self):
+        objects = self.objects(240, {0: (0, 240, 2), 1: (0, 48, 11), 2: (72, 78, 4), 3: (144, 168, 4)})
+        objects[168:240, 0] = 0
+        visibility = np.zeros(240, dtype=np.int8)
+        pick_logic.pick(objects, visibility=visibility)
+        self.assertEqual(pick_logic.fresh_starts(visibility), [])
+
+    def test_a_padded_stretch_repeats_its_own_last_mask_without_crossing_the_cut(self):
+        masks = np.arange(120, dtype=np.uint8).reshape(120, 1, 1, 1)
+        part = pick_logic.slice_masks(masks, 24, 72, 24)
+        np.testing.assert_array_equal(part.ravel(), [*range(24, 72), *([71] * 24)])
+        np.testing.assert_array_equal(pick_logic.slice_masks(masks, 118, 3).ravel(), [118, 119, 0])
+
     @staticmethod
     def hint(frame, left):
         """A browser sighting of a person at `left` (as in objects()) at `frame`."""
@@ -107,6 +135,17 @@ class PickLogicTest(unittest.TestCase):
         track = pick_logic.pick(objects)
         self.assertTrue(all(frame.any() for frame in track))
         np.testing.assert_array_equal(track[40], objects[40, 2])
+
+    def test_short_gaps_are_bridged_with_the_masks_either_side_and_long_ones_kept(self):
+        masks = np.zeros((60, 16, 16), dtype=bool)
+        masks[:10, 2:14, 2:6] = True
+        masks[20:30, 2:14, 8:12] = True  # Back 10 frames later, moved: bridged.
+        masks[50:, 2:14, 8:12] = True  # Back 20 frames later: really gone, kept empty.
+        track = pick_logic.bridge_gaps(packed(masks))
+        on = [bool(frame.any()) for frame in track]
+        self.assertEqual(on, [True] * 30 + [False] * 20 + [True] * 10)
+        np.testing.assert_array_equal(track[12], track[9])
+        np.testing.assert_array_equal(track[17], track[20])
 
     def test_tracking_starts_again_only_over_the_gap_around_a_missed_sighting(self):
         masks = np.zeros((40, 16, 16), dtype=bool)

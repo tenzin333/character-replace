@@ -36,6 +36,12 @@ def seed_hint(hints):
     return best
 
 
+def seed_order(hints, most=8):
+    """Sightings to try starting from, largest first: the largest can be a pile-up where SAM 3 finds no one,
+    and then a smaller, clearer sighting of the same person still can."""
+    return sorted(hints, key=lambda hint: hint[3] * hint[4], reverse=True)[:most]
+
+
 def hint_frame(hint, frames):
     return min(frames - 1, max(0, round(hint[0] * FPS)))
 
@@ -90,7 +96,61 @@ def _anchor_votes(objects, on, anchors):
     return agree, disagree
 
 
-def pick(objects, anchors=()):
+UNKNOWN, CONTACT, ALONE = 0, -1, 1
+
+
+def _visibility(objects, picked, present):
+    """A second person's box crossing the pick is evidence of contact. Only a solo frame is clear."""
+    target = unpack(objects[picked])
+    least = target.size * MIN_AREA
+    if np.count_nonzero(target) <= least:
+        return UNKNOWN
+    left, top, right, bottom = _box(target)
+    status = ALONE
+    for other in present:
+        if other == picked:
+            continue
+        mask = unpack(objects[other])
+        if np.count_nonzero(mask) <= least:
+            continue
+        status = UNKNOWN
+        x, y, r, b = _box(mask)
+        if left < r and x < right and top < b and y < bottom:
+            return CONTACT
+    return status
+
+
+def fresh_starts(visibility):
+    """First whole second alone after contact, in the same time units as worker.segments.
+
+    Require half a second of crossing boxes in the preceding two seconds, then a full
+    second alone. Brief crossings and flickering detections should not add renders.
+    """
+    starts = []
+    for frame in range(FPS, len(visibility) - FPS + 1, FPS):
+        before = visibility[max(0, frame - 2 * FPS):frame]
+        if (np.count_nonzero(before == CONTACT) >= FPS // 2
+                and not np.all(before[-FPS:] == ALONE)
+                and np.all(visibility[frame:frame + FPS] == ALONE)):
+            starts.append(frame // FPS)
+    return starts
+
+
+def slice_masks(packed, start, count, pad_frames=0):
+    """Slice the real frames, then repeat the final mask for ffmpeg's cloned frames."""
+    real = count - pad_frames
+    if real <= 0:
+        raise ValueError("A stretch must contain at least one real frame.")
+    part = packed[start:start + real]
+    if len(part) < real:
+        # The video can run a frame or two longer than the tracks.
+        part = np.concatenate([part, np.zeros((real - len(part), *packed.shape[1:]), dtype=packed.dtype)])
+    if pad_frames:
+        part = np.concatenate([part, np.repeat(part[-1:], pad_frames, axis=0)])
+    return part
+
+
+def pick(objects, anchors=(), visibility=None):
     """The picked person's track from SAM's tracks of everyone, [frames, objects, height, width / 8].
 
     Object 0 is seeded from the picked box at frame 0. anchors: (frame, hint) for the browser's other
@@ -149,6 +209,27 @@ def pick(objects, anchors=()):
     track = np.zeros_like(objects[:, 0])
     shown = np.flatnonzero(owner >= 0)
     track[shown] = objects[shown, owner[shown]]
+    # Measure before discarding the other people. A bridged mask is never evidence of being alone.
+    if visibility is not None:
+        for frame in shown:
+            visibility[frame] = _visibility(objects[frame], owner[frame], np.flatnonzero(on[frame]))
+    return track
+
+
+def bridge_gaps(track, longest=MAX_REJOIN_GAP_FRAMES):
+    """The track with gaps of up to `longest` frames between two sightings filled by holding the masks on either side.
+
+    SAM drops a person for a few frames where two players cross; left empty, H3 leaves them unchanged for those
+    frames, a visible flash of the original person. The grown render mask covers the little movement in between.
+    """
+    shown = track.reshape(track.shape[0], -1).any(axis=1)
+    frames = np.flatnonzero(shown)
+    for before, after in zip(frames, frames[1:]):
+        gap = after - before - 1
+        if 0 < gap <= longest:
+            middle = before + 1 + gap // 2
+            track[before + 1:middle] = track[before]
+            track[middle:after] = track[after]
     return track
 
 
