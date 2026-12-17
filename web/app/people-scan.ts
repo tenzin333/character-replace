@@ -10,8 +10,10 @@ const VERSION = "1.4.0";
 const WASM = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}/wasm`;
 const DETECTOR = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
 const EMBEDDER = "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite";
-const MAX_SAMPLES = 90;
-const MIN_GAP_SECONDS = 0.5;
+// A sample every quarter second: at half a second, two players crossing in a tackle overlap and look
+// about equally like the one before, and the scan swaps them (seen on a 23-second match clip).
+const MAX_SAMPLES = 120;
+const MIN_GAP_SECONDS = 0.25;
 const MAX_EDGE = 640;
 // Matches the renderer, which never draws people smaller than this share of the frame.
 const MIN_AREA = 0.015;

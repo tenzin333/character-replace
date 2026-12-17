@@ -19,11 +19,15 @@ from .render_strategy import StrategySelectionFailed, confirmed_render_strategy,
 
 FRAMES_PER_SECOND = 24
 MAX_TARGETS = 10
-MAX_HINTS_PER_TARGET = 12
+MAX_HINTS_PER_TARGET = 90
 # Share of an appearance's mask that must fall inside the picked box to count as the same person.
 MIN_INSIDE = 0.5
 # Detector boxes are tight; allow for the mask's hair, hands and feet around them.
 BOX_PADDING = 0.1
+# A new track picks up a lost person when it starts within this many frames of where they were last
+# seen, and its mask touches theirs once each is grown by this share of its size.
+MAX_REJOIN_GAP_FRAMES = 12
+REJOIN_PADDING = 0.25
 
 
 def comfy_temp_directory():
@@ -82,10 +86,13 @@ def _open_masks(archive):
     return stream, shape
 
 
-def _read_masks(analysis, temp_dir, wanted=()):
-    """The masks' shape and only the wanted frames: the whole array of a long video is many GB once decompressed."""
+def _visit_masks(analysis, temp_dir, wanted=(), visit=None):
+    """Stream the masks once and call visit(frame, packed) for each wanted frame; returns their shape.
+
+    Frames are visited one at a time and never kept: the whole array of a long video is many GB once
+    decompressed, and a pick can name a hundred frames.
+    """
     path = _tracks_path(analysis, temp_dir)
-    frames = {}
     try:
         with zipfile.ZipFile(path) as archive:
             stream, shape = _open_masks(archive)
@@ -101,15 +108,15 @@ def _read_masks(analysis, temp_dir, wanted=()):
                             raise ValueError("truncated masks")
                         filled += count
                     if frame in wanted:
-                        frames[frame] = np.frombuffer(buffer, np.uint8).reshape(shape[1:]).copy()
+                        visit(frame, np.frombuffer(buffer, np.uint8).reshape(shape[1:]))
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         raise JobFailed("OpenJutsu's target tracks have an unexpected format.") from None
-    return shape, frames
+    return shape
 
 
 def tracks_shape(analysis, temp_dir):
     """[frames, tracks, height, width / 8] of the saved tracks, read from the header alone."""
-    return _read_masks(analysis, temp_dir)[0]
+    return _visit_masks(analysis, temp_dir)
 
 
 def _inside_share(mask, hint):
@@ -124,32 +131,136 @@ def _inside_share(mask, hint):
     return int(mask[top:bottom, left:right].sum()) / total if total else None
 
 
+def _mask_box(mask):
+    """Normalized [left, top, right, bottom] of a mask, or None when it is empty."""
+    rows = np.flatnonzero(mask.any(axis=1))
+    if not rows.size:
+        return None
+    columns = np.flatnonzero(mask.any(axis=0))
+    height, width = mask.shape
+    return (columns[0] / width, rows[0] / height, (columns[-1] + 1) / width, (rows[-1] + 1) / height)
+
+
+def _near(left, right):
+    """Whether two mask boxes touch once each is grown by REJOIN_PADDING of its size."""
+    if left is None or right is None:
+        return False
+    def grown(box):
+        pad_x, pad_y = (box[2] - box[0]) * REJOIN_PADDING, (box[3] - box[1]) * REJOIN_PADDING
+        return box[0] - pad_x, box[1] - pad_y, box[2] + pad_x, box[3] + pad_y
+    a, b = grown(left), grown(right)
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _overlaps(left, right):
+    return any(max(a, c) < min(b, d) for a, b in left["on"] for c, d in right["on"])
+
+
+def _handoffs(earlier, later):
+    """(last frame of earlier, first frame of later) for each place later picks up soon after earlier stops."""
+    return [
+        (end - 1, start)
+        for _, end in earlier["on"]
+        for start, _ in later["on"]
+        if 0 <= start - end <= MAX_REJOIN_GAP_FRAMES
+    ]
+
+
 def picked_appearances(analysis, targets, temp_dir):
-    """Indices into selection_candidates() of every appearance of a picked person."""
+    """Indices into selection_candidates() of every appearance of a picked person.
+
+    An appearance whose mask lies inside the picked boxes is the person. The tracker also loses
+    people when someone passes in front of them or they fall, and starts a new track when it finds
+    them again; such a track joins the person when it starts close to where they were last seen,
+    soon after, and is never on screen at the same time as them: nobody is in two places at once.
+    """
     candidates = selection_candidates(analysis)
-    wanted = {round(hint[0] * FRAMES_PER_SECOND) for target in targets for hint in target}
-    shape, packed = _read_masks(analysis, temp_dir, wanted)
-    frames, tracks = shape[:2]
-    matched = []
+    hinted = {}
+    for number, target in enumerate(targets):
+        for hint in target:
+            hinted.setdefault(round(hint[0] * FRAMES_PER_SECOND), []).append((number, hint))
+    links = [
+        (earlier, later, last, first)
+        for earlier, left in enumerate(candidates)
+        for later, right in enumerate(candidates)
+        if earlier != later and not _overlaps(left, right)
+        for last, first in _handoffs(left, right)
+    ]
+    edges = {}
+    for _, _, last, first in links:
+        edges.setdefault(last, set())
+        edges.setdefault(first, set())
+    for earlier, later, last, first in links:
+        edges[last].add(candidates[earlier]["track"])
+        edges[first].add(candidates[later]["track"])
+
+    hits = {}
+    boxes = {}
+
+    def visit(frame, packed):
+        for index, person in enumerate(candidates):
+            track = person["track"]
+            if track >= packed.shape[0]:
+                continue
+            on = any(start <= frame < end for start, end in person["on"])
+            needs_box = track in edges.get(frame, ())
+            if not (on and frame in hinted) and not needs_box:
+                continue
+            mask = np.unpackbits(packed[track], axis=-1, bitorder="little")
+            if needs_box:
+                boxes[frame, track] = _mask_box(mask)
+            if on:
+                for number, hint in hinted.get(frame, ()):
+                    share = _inside_share(mask, hint)
+                    if share is not None:
+                        counts = hits.setdefault((index, number), [0, 0])
+                        counts[0] += share >= MIN_INSIDE
+                        counts[1] += 1
+
+    shape = _visit_masks(analysis, temp_dir, set(hinted) | set(edges), visit)
+    tracks = shape[1]
+    owner = {}
     for index, person in enumerate(candidates):
         if person["track"] >= tracks:
             continue
-        for target in targets:
-            hits = checks = 0
-            for hint in target:
-                frame = round(hint[0] * FRAMES_PER_SECOND)
-                if frame >= frames or not any(start <= frame < end for start, end in person["on"]):
-                    continue
-                mask = np.unpackbits(packed[frame][person["track"]], axis=-1, bitorder="little")
-                share = _inside_share(mask, hint)
-                if share is None:
-                    continue
-                checks += 1
-                hits += share >= MIN_INSIDE
-            if hits and hits * 2 >= checks:
-                matched.append(index)
+        for number in range(len(targets)):
+            found, checks = hits.get((index, number), (0, 0))
+            if found and found * 2 >= checks:
+                owner[index] = number
                 break
-    return matched
+
+    # Follow each person across the tracker's handoffs until nothing more joins.
+    while True:
+        claims = {}
+        for earlier, later, last, first in links:
+            for seen, unseen, seen_frame, unseen_frame in (
+                (earlier, later, last, first), (later, earlier, first, last),
+            ):
+                if seen not in owner or unseen in owner or candidates[unseen]["track"] >= tracks:
+                    continue
+                number = owner[seen]
+                if any(
+                    owner.get(index) == number and _overlaps(candidates[index], candidates[unseen])
+                    for index in owner
+                ):
+                    continue
+                if _near(boxes.get((seen_frame, candidates[seen]["track"])),
+                         boxes.get((unseen_frame, candidates[unseen]["track"]))):
+                    claims.setdefault(unseen, set()).add(number)
+        # A track two picked people could have become is left alone rather than guessed,
+        # and so are two tracks that would put one person in two places at once.
+        joined = {index: numbers.pop() for index, numbers in claims.items() if len(numbers) == 1}
+        joined = {
+            index: number for index, number in joined.items()
+            if not any(
+                other != index and joined[other] == number and _overlaps(candidates[index], candidates[other])
+                for other in joined
+            )
+        }
+        if not joined:
+            break
+        owner.update(joined)
+    return sorted(owner)
 
 
 def picked_render_strategy(analysis, targets, temp_dir):

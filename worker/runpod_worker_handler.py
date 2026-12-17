@@ -12,10 +12,12 @@ from .media import open_private_media
 from .moderation import screen_video
 from .openjutsu_client import OpenJutsuClient
 from .render import (
-    MAX_OUTPUT_DURATION_SECONDS, MAX_VIDEO_DURATION_SECONDS, JobFailed, fit_source_video, stage_inputs, submit_people_analysis, submit_render,
-    wait_for_people_analysis, wait_for_result,
+    MAX_OUTPUT_DURATION_SECONDS, MAX_VIDEO_BYTES, MAX_VIDEO_DURATION_SECONDS, VIDEO_EXTENSIONS, JobFailed, fit_source_video,
+    input_file, stage_inputs, submit_people_analysis, submit_render, wait_for_people_analysis, wait_for_result,
 )
 from .memory import MemoryLog
+from .picked_track import PickedTrackingFailed, picked_track_strategy, track_picked_people
+from .segments import plan_segments, render_segments
 from .render_strategy import RenderStrategy, StrategySelectionFailed, select_render_strategy
 from .target_selection import comfy_temp_directory, parse_targets, picked_render_strategy, tracks_shape
 
@@ -31,6 +33,23 @@ def log_analysis(analysis):
         except (JobFailed, KeyError):
             line += ", tracks file unreadable"
     print(line, flush=True)
+
+
+def _seconds(frames):
+    return f"{frames / 24:.1f}"
+
+
+def log_coverage(targets, analysis):
+    """When the browser saw each picked person and when the tracking has them: where a swap will be missing."""
+    people = analysis.get("people")
+    for number, hints in enumerate(targets, 1):
+        seen = " ".join(f"{hint[0]:.1f}" for hint in sorted(hints))
+        print(f"Picked person {number} seen by the browser at (s): {seen}", flush=True)
+        person = people[number - 1] if isinstance(people, list) and len(people) >= number else None
+        runs = person.get("on") if isinstance(person, dict) else None
+        if isinstance(runs, list):
+            tracked = ", ".join(f"{_seconds(start)}-{_seconds(end)}" for start, end in runs) or "never"
+            print(f"Picked person {number} tracked on screen (s): {tracked}", flush=True)
 
 
 def handler(job):
@@ -108,9 +127,22 @@ def handler(job):
         stage_inputs(media, root, render_inputs)
         # The analysis and the render then work on just the picked part, from its start, at a size they need.
         render_inputs["video_path"] = fit_source_video(root, {**render_inputs, "start_seconds": start_seconds})
+        decision = None
         if sole_person:
             decision = RenderStrategy("simple", "the browser saw only the picked person")
-        else:
+        elif targets and os.environ.get("COMFYUI_URL") and os.environ.get("PICKED_TRACKING") != "off":
+            # Follow the picks with SAM 3.1 from where they were picked. Should it fail or drift to someone
+            # else, OpenJutsu's Find people below decides instead, as it did before.
+            try:
+                video = input_file(root, render_inputs["video_path"], VIDEO_EXTENSIONS, MAX_VIDEO_BYTES)
+                analysis = track_picked_people(video, duration_seconds, targets, comfy_temp_directory())
+                log_analysis(analysis)
+                print("Picked tracking checks:", analysis.get("checks"), flush=True)
+                log_coverage(targets, analysis)
+                decision = picked_track_strategy(analysis)
+            except (PickedTrackingFailed, StrategySelectionFailed) as exc:
+                print("Picked tracking fell back to people analysis:", str(exc), flush=True)
+        if decision is None:
             analysis_id = submit_people_analysis(client, root, render_inputs)
             print("Submitted people analysis with provider ID:", analysis_id)
             analysis = wait_for_people_analysis(client, analysis_id, 3)
@@ -129,12 +161,23 @@ def handler(job):
             "labels": decision.labels,
         }
         print("Selected render mode:", decision.mode, "-", decision.reason)
-        provider_id = submit_render(client, root, render_inputs)
-        print("Submitted render with provider ID:", provider_id)
-        result = wait_for_result(
-            client, root, public_id, provider_id, 3,
-            expected_duration=duration_seconds,
-        )
+        # Where the picked people leave the frame for a while, only the stretches they are in are rendered:
+        # H3 refuses a clip with no one to replace, and the frames without them stay as they are anyway.
+        pieces = None
+        if decision.mode == "montage" and os.environ.get("COMFYUI_URL") and os.environ.get("SPLIT_RENDERS") != "off":
+            pieces = plan_segments(decision.labels, duration_seconds)
+        if pieces:
+            print("Rendering only where the picked people are on screen:",
+                  ", ".join(f"{start}-{end} s" for start, end in pieces), flush=True)
+            result = render_segments(client, root, public_id, render_inputs, render_inputs["strategy"], pieces,
+                                     comfy_temp_directory())
+        else:
+            provider_id = submit_render(client, root, render_inputs)
+            print("Submitted render with provider ID:", provider_id)
+            result = wait_for_result(
+                client, root, public_id, provider_id, 3,
+                expected_duration=duration_seconds,
+            )
         verdict = screen_video(root / result)
         result_key = f"{prefix}/result.mp4"
         media.upload_video(result_key, root / result, overwrite=False)

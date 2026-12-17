@@ -9,6 +9,17 @@ from scripts import runpod_bootstrap as bootstrap
 
 
 class RunpodBootstrapTests(unittest.TestCase):
+    def test_our_picked_person_node_is_installed_fresh_into_comfyui(self):
+        with TemporaryDirectory() as comfy:
+            target = Path(comfy, "custom_nodes", "character_replace_pick")
+            target.mkdir(parents=True)
+            Path(target, "stale.py").write_text("old")
+            bootstrap.install_pick_node(comfy)
+            self.assertTrue(Path(target, "__init__.py").is_file())
+            self.assertTrue(Path(target, "pick_logic.py").is_file())
+            self.assertFalse(Path(target, "stale.py").exists())
+        self.assertIn("CharacterReplacePickedTrack", bootstrap.REQUIRED_NODES)
+
     def test_memory_patches_apply_once_and_refuse_changed_upstream_code(self):
         files = {}
         for relative, original, replacement in bootstrap.MEMORY_PATCHES:

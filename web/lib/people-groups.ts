@@ -10,8 +10,8 @@ export type Person = { id: number; sightings: Sighting[] };
 export type TargetHint = [number, number, number, number, number];
 
 export const MAX_TARGETS = 10;
-// Every sighting the scan can make (people-scan.ts takes at most 90 samples), so the renderer can check
-// each stretch of the person against its own tracks.
+// Sightings spread over the whole part (people-scan.ts takes up to 120 samples), so the renderer can
+// check each stretch of the person against its own tracks.
 export const MAX_HINTS_PER_TARGET = 90;
 // Two sightings in consecutive samples are the same person when their boxes overlap this much.
 const CONTINUITY_IOU = 0.3;
@@ -20,8 +20,9 @@ const CONTINUITY_LOOK = 0.5;
 // Otherwise (after a cut or a gap) they are the same person when they look this alike.
 const SAME_LOOK = 0.8;
 // A person who vanishes (behind someone, or falling) and someone new who appears where they were, soon after,
-// are the same person when the two are never seen at once and look at least this alike.
-const REJOIN_SECONDS = 2.5;
+// are the same person when the two are never seen at once and look at least this alike. A long hug can
+// hide someone for a few seconds.
+const REJOIN_SECONDS = 4;
 const REJOIN_PADDING = 0.5;
 const REJOIN_LOOK = 0.5;
 const MIN_SIGHTINGS = 2;

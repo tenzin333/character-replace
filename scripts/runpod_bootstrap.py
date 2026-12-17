@@ -155,7 +155,10 @@ MODELS = (
 REQUIRED_NODES = (
     "VHS_LoadVideo", "H3AddFitCheck", "SAM3_VideoTrack", "H3TrackCrops", "H3TrackRoles",
     "H3MontagePeople", "H3MontageTracks", "H3MontagePlan", "H3MontagePass",
+    "VHS_LoadVideoPath", "SAM3_Detect", "CharacterReplacePickedTrack", "CharacterReplaceSliceTracks",
 )
+# Our own node: tracks the people a user picked with SAM 3.1 (comfy_nodes/ in this repository).
+PICK_NODE = Path(__file__).resolve().parent.parent / "comfy_nodes" / "character_replace_pick"
 
 # Shows HTTP status, content type and body when an API reply is not JSON.
 READ_JSON = (
@@ -229,7 +232,18 @@ def install_nodes():
         if requirements.exists() and not marker.exists():
             run([sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)])
             marker.write_text("ok")
+    install_pick_node()
     patch_memory_spikes()
+
+
+def install_pick_node(comfy=None):
+    """Copy our picked-person tracking node into ComfyUI, replacing any earlier copy."""
+    if not (PICK_NODE / "__init__.py").is_file():
+        raise RuntimeError(f"The picked-person tracking node was not found at {PICK_NODE}.")
+    target = Path(comfy or COMFY) / "custom_nodes" / PICK_NODE.name
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(PICK_NODE, target, ignore=shutil.ignore_patterns("__pycache__"))
+    log(f"installed {PICK_NODE.name}")
 
 
 def patch_memory_spikes(comfy=None):
@@ -572,7 +586,8 @@ def run_serverless():
         paths = {folder_name: str(MODEL_DIR.resolve() / folder_name) for _, _, folder_name, _, _ in MODELS}
         model_config.write_text(json.dumps({"character_replace": paths}), encoding="utf-8")
         services = start_services(password, model_config=model_config, cleanup=cleanup)
-        env = dict(os.environ, OPENJUTSU_API_ORIGIN=f"http://127.0.0.1:{WEB_PORT}")
+        # The handler also talks to ComfyUI itself, to track picked people with SAM 3.1.
+        env = dict(os.environ, OPENJUTSU_API_ORIGIN=f"http://127.0.0.1:{WEB_PORT}", COMFYUI_URL=f"http://127.0.0.1:{COMFY_PORT}")
         env.pop("OPENJUTSU_PUBLIC_ORIGIN", None)
         handler = start(
             [os.environ.get("RUNPOD_HANDLER_PYTHON", sys.executable), "-u", "-m", "worker.runpod_worker_handler"],

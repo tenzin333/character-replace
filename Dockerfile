@@ -11,6 +11,7 @@ RUN python3.12 -m venv --system-site-packages /opt/comfy-venv \
     && command -v ffprobe
 
 COPY scripts/runpod_bootstrap.py scripts/character_replace_spill.py ./scripts/
+COPY comfy_nodes/ ./comfy_nodes/
 RUN test -f "$COMFYUI_DIR/main.py" \
     && PIP_CONSTRAINT=/opt/comfyui-runtime-constraints.txt \
        /opt/comfy-venv/bin/python ./scripts/runpod_bootstrap.py --install-only

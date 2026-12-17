@@ -14,6 +14,7 @@ from worker.render import (
     JobFailed, _save_output, submit_people_analysis, submit_render,
     validate_video_duration, wait_for_people_analysis, wait_for_result,
 )
+from worker.picked_track import PickedTrackingFailed
 from worker.runpod_worker_handler import handler
 
 
@@ -146,6 +147,117 @@ class RunpodWorkerTests(unittest.TestCase):
             {"track": 7, "start": 110, "end": 144, "role": 1},
         ))
 
+    def rejoin_analysis(self, temp, lost_start, lost_columns):
+        """The left person is lost at frame 70; a new track 9 appears at lost_start in lost_columns."""
+        masks = np.zeros((144, 12, 64, 64), dtype=bool)
+        masks[0:70, 4, 10:60, 6:19] = True
+        masks[lost_start:144, 9, 10:60, lost_columns[0]:lost_columns[1]] = True
+        masks[72:144, 7, 10:60, 38:51] = True
+        np.savez_compressed(
+            Path(temp, "h3_montage_people_00003_.npz"),
+            packed_masks=np.packbits(masks, axis=-1, bitorder="little"),
+            orig_size=np.array([64, 64]),
+        )
+        return {
+            "frames": 144,
+            "tracks": "h3_montage_people_00003_.npz",
+            "people": [
+                {"track": 4, "start": 0, "end": 70, "role": 0, "pick": 0, "on": [[0, 70]], "area": 0.16},
+                {"track": 7, "start": 72, "end": 144, "role": 0, "pick": 0, "on": [[72, 144]], "area": 0.16},
+                {"track": 9, "start": lost_start, "end": 144, "role": 0, "pick": 0,
+                 "on": [[lost_start, 144]], "area": 0.16},
+            ],
+        }
+
+    def test_a_picked_person_the_tracker_lost_is_followed_onto_their_new_track(self):
+        with TemporaryDirectory() as temp:
+            # Picked only before frame 70; picked up again by track 9 right where they were.
+            _, submit = self.run_picked([self.LEFT], temp, self.rejoin_analysis(temp, 76, (8, 21)))
+        self.assertEqual(submit.call_args.args[2]["strategy"]["labels"], (
+            {"track": 4, "start": 0, "end": 70, "role": 1},
+            {"track": 9, "start": 76, "end": 144, "role": 1},
+        ))
+
+    def test_a_new_track_is_not_joined_when_it_is_far_away_late_or_on_screen_together(self):
+        cases = (
+            (76, (40, 53)),  # Starts on the other side of the frame.
+            (100, (8, 21)),  # Starts too long after the person was lost.
+            (60, (8, 21)),  # On screen with the person: someone else standing close.
+        )
+        for lost_start, columns in cases:
+            with self.subTest(lost_start=lost_start, columns=columns), TemporaryDirectory() as temp:
+                _, submit = self.run_picked([self.LEFT], temp, self.rejoin_analysis(temp, lost_start, columns))
+                self.assertEqual(submit.call_args.args[2]["strategy"]["labels"], (
+                    {"track": 4, "start": 0, "end": 70, "role": 1},
+                ))
+
+    SAM_TRACKED = {
+        "frames": 144, "tracks": "h3_montage_people_00009_.npz", "checks": [{"hints": 2, "checked": 2, "inside": 2}],
+        "people": [{"track": 0, "start": 0, "end": 144, "role": 1, "pick": 1, "on": [[0, 90], [100, 144]], "area": 0.2}],
+    }
+
+    def run_sam_picked(self, temp, tracking, env=None, extra=None):
+        with (
+            patch("worker.runpod_worker_handler.input_file", return_value=Path(temp, "source.mp4")),
+            patch("worker.runpod_worker_handler.track_picked_people", side_effect=tracking) as track,
+        ):
+            result, submit = self.run_picked([self.LEFT], temp, self.picked_analysis(temp), extra, env={
+                "COMFYUI_URL": "http://127.0.0.1:18188", **(env or {})})
+        return result, submit, track
+
+    def test_a_pick_is_followed_by_sam_without_analyzing_everyone(self):
+        with TemporaryDirectory() as temp:
+            result, submit, track = self.run_sam_picked(temp, lambda *args: self.SAM_TRACKED)
+        self.assertEqual(track.call_args.args[1:3], (6, [self.LEFT]))
+        self.analyze.assert_not_called()
+        strategy = submit.call_args.args[2]["strategy"]
+        self.assertEqual(strategy["tracks"], "h3_montage_people_00009_.npz")
+        self.assertEqual(strategy["labels"], (
+            {"track": 0, "start": 0, "end": 90, "role": 1},
+            {"track": 0, "start": 100, "end": 144, "role": 1},
+        ))
+        self.assertEqual(result["strategy_reason"], "picked people tracked by SAM 3.1")
+
+    def test_people_analysis_decides_when_sam_fails_or_drifts(self):
+        drifted = {**self.SAM_TRACKED, "checks": [{"hints": 2, "checked": 2, "inside": 0}]}
+
+        def failed(*args):
+            raise PickedTrackingFailed("ComfyUI could not be reached")
+
+        for tracking in (failed, lambda *args: drifted):
+            with self.subTest(tracking=tracking), TemporaryDirectory() as temp:
+                result, submit, _ = self.run_sam_picked(temp, tracking)
+                self.analyze.assert_called_once()
+                self.assertEqual(submit.call_args.args[2]["strategy"]["labels"], ({"track": 4, "start": 0, "end": 70, "role": 1},))
+                self.assertEqual(result["strategy_reason"], "user-confirmed target tracks")
+
+    def test_sam_tracking_can_be_switched_off(self):
+        with TemporaryDirectory() as temp:
+            _, _, track = self.run_sam_picked(temp, lambda *args: self.SAM_TRACKED, {"PICKED_TRACKING": "off"})
+        track.assert_not_called()
+        self.analyze.assert_called_once()
+
+    def test_only_the_stretches_with_the_picked_person_are_rendered(self):
+        # On screen 0-90 and 400-552 of a 23-second part: 13 s without them between.
+        tracked = {**self.SAM_TRACKED, "frames": 552, "people": [
+            {"track": 0, "start": 0, "end": 552, "role": 1, "pick": 1, "on": [[0, 90], [400, 552]], "area": 0.2}]}
+        with TemporaryDirectory() as temp, patch("worker.runpod_worker_handler.render_segments",
+                                                  return_value="results/joined.mp4") as split:
+            result, submit, _ = self.run_sam_picked(temp, lambda *args: tracked, extra={"duration_seconds": 23})
+        submit.assert_not_called()
+        self.assertEqual(split.call_args.args[4]["tracks"], "h3_montage_people_00009_.npz")
+        self.assertEqual(split.call_args.args[5], [(0, 4), (16, 23)])
+        self.assertEqual(result["result_path"], f"{PREFIX}/result.mp4")
+
+    def test_renders_can_be_kept_whole(self):
+        tracked = {**self.SAM_TRACKED, "frames": 552, "people": [
+            {"track": 0, "start": 0, "end": 552, "role": 1, "pick": 1, "on": [[0, 90], [400, 552]], "area": 0.2}]}
+        with TemporaryDirectory() as temp, patch("worker.runpod_worker_handler.render_segments") as split:
+            _, submit, _ = self.run_sam_picked(temp, lambda *args: tracked, {"SPLIT_RENDERS": "off"},
+                                               extra={"duration_seconds": 23})
+        split.assert_not_called()
+        submit.assert_called_once()
+
     def test_a_pick_that_matches_no_tracked_person_returns_credits(self):
         empty_corner = [[1.0, 0.85, 0.0, 0.1, 0.1], [5.0, 0.85, 0.0, 0.1, 0.1]]
         with TemporaryDirectory() as temp:
@@ -190,7 +302,7 @@ class RunpodWorkerTests(unittest.TestCase):
     def test_malformed_picks_are_rejected_before_network_access(self):
         with patch.object(httpx, "Client") as client:
             for targets in ([], [[]], [[[1, 0, 0, 0.5]]], [[[7, 0, 0, 0.5, 0.5]]], [[[1, 0.8, 0, 0.5, 0.5]]],
-                            [[["1", 0, 0, 0.5, 0.5]]], [[[1, 0, 0, 0, 0.5]]], [self.LEFT] * 11, "left"):
+                            [[["1", 0, 0, 0.5, 0.5]]], [[[1, 0, 0, 0, 0.5]]], [self.LEFT] * 11, [self.LEFT * 46], "left"):
                 with self.subTest(targets=targets), self.assertRaisesRegex(JobFailed, "picked people are invalid"):
                     handler({"input": {**INPUT, "targets": targets}})
             client.assert_not_called()

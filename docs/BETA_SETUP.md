@@ -28,6 +28,30 @@ picked person and nobody else, the worker skips its people analysis and renders
 in single-person mode; set `ANALYZE_SOLE_PERSON=1` on the endpoint to always run
 it. Deploy the worker before the web app.
 
+When the user picks people, the worker tracks only them with SAM 3.1, starting
+from the box of the picture they ticked and running forwards and backwards from
+there (our ComfyUI node in `comfy_nodes/character_replace_pick`, installed by the
+image build). It detects "person" on every frame, which keeps the track alive
+through blur. Every place the browser saw the person is an anchor: whichever SAM
+track lies in that box is them, so a lost person is picked up again at the next
+sighting, and a track that slid onto someone else (a hug) stops at the sighting
+it misses; a sighting whose box holds two people (a tackle, a hug) decides
+nothing. Without a sighting, a new track starting where they vanished, within
+2 s, continues them. Where the track still shows no one at a sighting (heavy
+blur), SAM starts again from that sighting's box over just that gap, up to 8
+times. This replaces the people analysis for picked jobs.
+If the tracking fails, or the track is not inside the browser's box at 60% of the
+moments the browser saw the person, the worker falls back to the people analysis.
+The log line `Picked tracking checks:` shows that agreement. Set
+`PICKED_TRACKING=off` on the endpoint to always use the people analysis.
+
+H3 fails a clip with no one to replace in it, so when the picked people are off
+screen for 4 s or more, the worker renders only the stretches they are in (each
+at least 3 s, as its own render) and splices them back into the original video
+with ffmpeg; the frames without them stay untouched. The log line
+`Rendering only where the picked people are on screen:` lists the stretches. Set
+`SPLIT_RENDERS=off` to always render the whole part in one go.
+
 ComfyUI holds every source frame in memory as 32-bit floats, so a 140-second
 1080p upload alone fills about 84 GB. Before the people analysis, the worker
 makes a smaller copy of any source whose short edge is above 720 px or the
