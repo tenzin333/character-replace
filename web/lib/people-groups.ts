@@ -10,13 +10,20 @@ export type Person = { id: number; sightings: Sighting[] };
 export type TargetHint = [number, number, number, number, number];
 
 export const MAX_TARGETS = 10;
-export const MAX_HINTS_PER_TARGET = 12;
+// Every sighting the scan can make (people-scan.ts takes at most 90 samples), so the renderer can check
+// each stretch of the person against its own tracks.
+export const MAX_HINTS_PER_TARGET = 90;
 // Two sightings in consecutive samples are the same person when their boxes overlap this much.
 const CONTINUITY_IOU = 0.3;
 // ...unless they look clearly different: at a cut, someone else can stand in the same place.
 const CONTINUITY_LOOK = 0.5;
 // Otherwise (after a cut or a gap) they are the same person when they look this alike.
 const SAME_LOOK = 0.8;
+// A person who vanishes (behind someone, or falling) and someone new who appears where they were, soon after,
+// are the same person when the two are never seen at once and look at least this alike.
+const REJOIN_SECONDS = 2.5;
+const REJOIN_PADDING = 0.5;
+const REJOIN_LOOK = 0.5;
 const MIN_SIGHTINGS = 2;
 const LARGE_AREA = 0.05;
 const MAX_PEOPLE = 12;
@@ -71,13 +78,52 @@ export function groupSightings(frames: Sighting[][]): Person[] {
       people.push({ id: people.length, sightings: [sighting], last: sighting, sum: [...sighting.embedding], look: normalize(sighting.embedding) });
     }
   }
-  const kept = people
+  const kept = rejoin(people)
     .filter(person => person.sightings.length >= MIN_SIGHTINGS
       || person.sightings.some(({ box }) => box[2] * box[3] >= LARGE_AREA))
     .sort((left, right) => presence(right) - presence(left))
     .slice(0, MAX_PEOPLE)
     .sort((left, right) => left.sightings[0].t - right.sightings[0].t);
   return kept.map(({ id, sightings }) => ({ id, sightings }));
+}
+
+function grown([x, y, width, height]: Box): Box {
+  return [x - width * REJOIN_PADDING, y - height * REJOIN_PADDING, width * (1 + 2 * REJOIN_PADDING), height * (1 + 2 * REJOIN_PADDING)];
+}
+
+/**
+ * Join each person who stops being seen to the one who appears where they were, soon after. One body
+ * looks quite different running, lying in a tackle and half hidden in a hug, so the look is only a
+ * weak check here; what decides is that the two are never in the frame together.
+ */
+function rejoin<T extends Person & { look: number[]; sum: number[]; last: Sighting }>(people: T[]): T[] {
+  const samples = (person: T) => new Set(person.sightings.map(({ sample }) => sample));
+  const groups = [...people];
+  for (;;) {
+    const pairs: { score: number; earlier: T; later: T }[] = [];
+    for (const earlier of groups) {
+      const seen = samples(earlier);
+      for (const later of groups) {
+        if (later === earlier) continue;
+        const first = later.sightings[0];
+        const gap = first.t - earlier.last.t;
+        if (gap <= 0 || gap > REJOIN_SECONDS || later.sightings.some(({ sample }) => seen.has(sample))) continue;
+        const alike = similarity(earlier.look, later.look);
+        if (alike < REJOIN_LOOK || iou(grown(earlier.last.box), grown(first.box)) <= 0) continue;
+        pairs.push({ score: alike - gap / REJOIN_SECONDS, earlier, later });
+      }
+    }
+    if (!pairs.length) return groups;
+    // The closest match joins first; one join per round keeps every pair one-to-one.
+    pairs.sort((left, right) => right.score - left.score);
+    const { earlier, later } = pairs[0];
+    earlier.sightings.push(...later.sightings);
+    earlier.sightings.sort((left, right) => left.sample - right.sample);
+    earlier.last = earlier.sightings[earlier.sightings.length - 1];
+    earlier.sum = earlier.sum.map((value, index) => value + (later.sum[index] || 0));
+    earlier.look = normalize(earlier.sum);
+    groups.splice(groups.indexOf(later), 1);
+  }
 }
 
 function presence(person: Person) {

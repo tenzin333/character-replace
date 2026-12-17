@@ -559,12 +559,35 @@ test("the browser scan follows people within a shot and finds them again after a
   assert.deepEqual(people.map(person => person.sightings.map(({ box }) => box[0])), [[0.1, 0.12, 0.6], [0.6, 0.58, 0.1]]);
 });
 
-test("hints cover only the rendered part, are capped, and pass the server check", () => {
-  const person = { id: 0, sightings: Array.from({ length: 40 }, (_, index) => sighting(index, [0.1, 0.1, 0.2, 0.7], [1])) };
+test("hints cover every sighting in the rendered part, are capped, and pass the server check", () => {
+  const person = { id: 0, sightings: Array.from({ length: 200 }, (_, index) => sighting(index, [0.1, 0.1, 0.2, 0.7], [1])) };
+  // Sightings every 0.5 s: 13 of them fall within 6 s, and all are sent.
   const hints = targetHints(person, 6);
-  assert.equal(hints.length, 12);
+  assert.equal(hints.length, 13);
   assert.ok(hints.every(([t]) => t <= 6));
   assert.deepEqual(parseTargets([hints], 6), [hints]);
   assert.equal(parseTargets([hints], 5), null);
   assert.equal(parseTargets(Array(11).fill(hints), 6), null);
+  const capped = targetHints(person, 100);
+  assert.equal(capped.length, 90);
+  assert.equal(parseTargets([[...capped, capped[0]]], 100), null);
+});
+
+test("the browser scan keeps one person who is lost behind someone, but never joins two people seen together", () => {
+  const runner = look(1, 0.2, 0);
+  const teammate = look(0.9, 0.3, 0.1);
+  const people = groupSightings([
+    [sighting(0, [0.3, 0.2, 0.2, 0.6], runner)],
+    [sighting(1, [0.35, 0.2, 0.2, 0.6], runner)],
+    // A teammate runs in and hides the runner for a moment.
+    [sighting(2, [0.4, 0.1, 0.3, 0.8], look(0, 1, 0))],
+    // The runner, on the ground now: a new box with a drifted look, near where they were.
+    [sighting(3, [0.3, 0.6, 0.4, 0.3], look(0.7, 0.5, 0.3)), sighting(3, [0.4, 0.1, 0.3, 0.8], look(0, 1, 0))],
+    [sighting(4, [0.3, 0.6, 0.4, 0.3], look(0.7, 0.5, 0.3)), sighting(4, [0.75, 0.1, 0.2, 0.7], teammate)],
+    [sighting(5, [0.75, 0.1, 0.2, 0.7], teammate)],
+  ]);
+  const runnerTile = people.find(person => person.sightings[0].sample === 0);
+  assert.deepEqual(runnerTile.sightings.map(({ sample }) => sample), [0, 1, 3, 4]);
+  // The teammate who stood in front of the runner was on screen with them and stays apart.
+  assert.ok(people.every(person => person === runnerTile || !person.sightings.some(({ sample }) => sample < 2)));
 });
