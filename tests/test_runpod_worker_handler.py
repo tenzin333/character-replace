@@ -472,6 +472,7 @@ class RunpodWorkerTests(unittest.TestCase):
             video.write_bytes(b"video")
             image.write_bytes(b"image")
             for strategy in (
+                {"mode": "simple"},
                 {"mode": "advanced"},
                 {
                     "mode": "montage",
@@ -490,6 +491,8 @@ class RunpodWorkerTests(unittest.TestCase):
                         submit_render(client, root, {**INPUT, "strategy": strategy})
                     fields = client.post.call_args.kwargs["data"]
                     self.assertEqual(fields["mode"], strategy["mode"])
+                    self.assertEqual(fields["motion"], "768")
+                    self.assertEqual(fields["margin"], "tight")
                     if strategy["mode"] == "montage":
                         self.assertEqual(fields["tracks"], strategy["tracks"])
                         self.assertEqual(json.loads(fields["labels"]), strategy["labels"])

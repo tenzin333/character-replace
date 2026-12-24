@@ -164,7 +164,9 @@ PROMPT_PATCHES = (
         "    for i, role, _, _ in swap:\n"
         "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n",
         "    for i, role, _, pic in swap:\n"
-        "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n"
+        "        lines.append(\"<Subject %d> follows %s frame by frame in <Video 1>. Match their facing direction, head turns, hand contacts, \"\n"
+        "                     \"gestures, footsteps, pauses, gaze, expressions and mouth shapes at the same moments. Keep back views facing away \"\n"
+        "                     \"and profile views in profile. Use the picture for appearance only.\" % (i, role))\n"
         "        # character-replace prompt patch: hold the look where the person is hard to see.\n"
         "        lines.append(\"<Subject %d> keeps the look of <Picture %d> in every frame, also while partly hidden, lying down, tangled with \"\n"
         "                     \"or held by someone else, and never takes on the look of anyone else in <Video 1>.\" % (i, pic))\n",
@@ -199,6 +201,7 @@ MODELS = (
 )
 
 REQUIRED_NODES = (
+    "CharacterReplaceComposite",
     "VHS_LoadVideo", "H3AddFitCheck", "SAM3_VideoTrack", "H3TrackCrops", "H3TrackRoles",
     "H3MontagePeople", "H3MontageTracks", "H3MontagePlan", "H3MontagePass",
     "VHS_LoadVideoPath", "SAM3_Detect", "CharacterReplacePickedTrack", "CharacterReplaceSliceTracks",
@@ -323,10 +326,43 @@ def patch_prompts(comfy=None):
         log(f"patched {relative} for pictures that are not a real person")
 
 
+def patch_swap_workflows(workflows):
+    """Restore the source outside H3's edit masks before overlap trimming."""
+    for mode in ("simple", "advanced", "montage"):
+        path = workflows / f"{mode}.api.json"
+        graph = json.loads(path.read_text(encoding="utf-8"))
+        trims = [node["inputs"] for node in graph.values() if node["class_type"] == "MiniMaxH3LoopTrim"]
+        edits = [node["inputs"] for node in graph.values() if node["class_type"] == "MiniMaxH3FantasticVideoEditLatent"]
+        if len(trims) != 1 or len(edits) != (2 if mode == "montage" else 1):
+            raise RuntimeError(f"Unexpected {mode} swap workflow layout")
+        trim = trims[0]
+        if graph[trim["images"][0]]["class_type"] == "CharacterReplaceComposite":
+            continue
+        source = next(edit for edit in edits if graph[edit["images"][0]]["class_type"] == "H3SourceSlice")
+        inputs = {"source": source["images"], "render": trim["images"], "mask": source["mask"]}
+        node_id = max(map(int, graph)) + 1
+        if mode == "montage":
+            # Follow the decoder's lazy switch. An unused second pass can have an empty mask.
+            decoder = graph[trim["images"][0]]
+            switch = graph[decoder["inputs"]["samples"][0]]
+            if switch["class_type"] != "ComfySwitchNode":
+                raise RuntimeError("Unexpected montage pass selection")
+            second = next(edit for edit in edits if edit is not source)
+            graph[str(node_id)] = {"class_type": "ComfySwitchNode", "inputs": {
+                "switch": switch["inputs"]["switch"], "on_true": second["mask"], "on_false": source["mask"],
+            }}
+            inputs["second_mask"] = [str(node_id), 0]
+            node_id += 1
+        graph[str(node_id)] = {"class_type": "CharacterReplaceComposite", "inputs": inputs}
+        trim["images"] = [str(node_id), 0]
+        path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+
+
 def build_app():
     if not (APP / "package.json").exists():
         run(["git", "clone", "https://github.com/D3voz/openjutsu.git", str(APP)])
     run(["git", "checkout", "-q", "-f", OPENJUTSU_REV], cwd=APP)
+    patch_swap_workflows(APP / "workflows")
 
     http_ts = APP / "lib" / "http.ts"
     source = http_ts.read_text(encoding="utf-8")

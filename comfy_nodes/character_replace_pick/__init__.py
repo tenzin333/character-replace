@@ -18,6 +18,7 @@ import comfy.utils
 import folder_paths
 from comfy_extras.nodes_sam3 import SAM3_Detect, SAM3_VideoTrack
 
+from .composite import CharacterReplaceComposite
 from .pick_logic import (FPS, bridge_gaps, check, fill_gap, fresh_starts, gap_around, hint_frame, join_directions, missed_hints, people, pick,
                          pixel_box, run_anchors, seed_hint, seed_order, slice_masks)
 
@@ -205,6 +206,7 @@ class CharacterReplaceSliceTracks:
 
 
 NODE_CLASS_MAPPINGS = {
+    "CharacterReplaceComposite": CharacterReplaceComposite,
     "CharacterReplacePickedTrack": CharacterReplacePickedTrack,
     "CharacterReplaceSliceTracks": CharacterReplaceSliceTracks,
 }

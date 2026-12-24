@@ -36,7 +36,8 @@ OUTPUT_DURATION_TOLERANCE_SECONDS = 1
 OUTPUT_ID = r"(?:[A-Za-z0-9_-]{1,128}|[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{43})"
 PRESET = {
     "resolution": "480p",
-    "motion": "512",
+    "motion": "768",
+    "margin": "tight",
     "start": "0",
     "steps": "6",
     "model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
