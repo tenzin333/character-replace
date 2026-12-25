@@ -17,22 +17,51 @@ export function env(name: string) {
 }
 
 let pool: Pool | undefined;
+// Lost or refused connections: the Supabase pooler drops idle ones and refuses new ones when full.
+const CONNECTION_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "57P01", "57P03", "08000", "08001", "08003", "08006", "XX000"]);
+function connectionLost(error: unknown) {
+  if (!error || typeof error !== "object") return false;
+  const { code, message } = error as { code?: string; message?: string };
+  return (code !== undefined && CONNECTION_CODES.has(code))
+    || /Connection terminated|timeout exceeded when trying to connect|max clients/i.test(message || "");
+}
 export function database() {
-  return pool ??= new Pool({ connectionString: env("DATABASE_URL"), max: 5, connectionTimeoutMillis: 5000 });
+  if (pool) return pool;
+  const created = new Pool({
+    connectionString: env("DATABASE_URL"), max: 5, connectionTimeoutMillis: 5000,
+    // Close idle connections before the pooler does, and keep live ones from going stale.
+    idleTimeoutMillis: 10_000, keepAlive: true,
+  });
+  // An idle connection the pooler closes is dropped from the pool; without this handler it crashes the process.
+  created.on("error", error => console.warn("Idle database connection closed", (error as { code?: string }).code || error.name));
+  // Single statements are retried once on a fresh connection when theirs was lost.
+  const query = created.query.bind(created) as (...args: unknown[]) => Promise<unknown>;
+  created.query = (async (...args: unknown[]) => {
+    try { return await query(...args); } catch (error) {
+      if (!connectionLost(error)) throw error;
+      console.warn("Retrying query after a lost database connection");
+      return query(...args);
+    }
+  }) as Pool["query"];
+  return pool = created;
 }
 
 export async function transaction<T>(fn: (db: PoolClient) => Promise<T>) {
   const db = await database().connect();
+  let broken = false;
   try {
     await db.query("BEGIN");
     const result = await fn(db);
     await db.query("COMMIT");
     return result;
   } catch (error) {
-    await db.query("ROLLBACK");
+    broken = connectionLost(error);
+    // A lost connection cannot roll back; the server already discarded the transaction.
+    if (!broken) await db.query("ROLLBACK").catch(() => { broken = true; });
     throw error;
   } finally {
-    db.release();
+    // A broken connection is destroyed instead of going back to the pool.
+    db.release(broken);
   }
 }
 
