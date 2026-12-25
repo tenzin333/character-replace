@@ -128,6 +128,75 @@ class RunpodWorkerTests(unittest.TestCase):
     LEFT = [[0.5, 0.1, 0.16, 0.2, 0.78], [2.0, 0.1, 0.16, 0.2, 0.78]]
     RIGHT = [[4.0, 0.6, 0.16, 0.2, 0.78], [5.5, 0.6, 0.16, 0.2, 0.78]]
 
+    def test_h3_main_frame_description_locks_dominant_track_without_browser_picks(self):
+        with TemporaryDirectory() as temp:
+            analysis = self.picked_analysis(temp)
+            lead, other = analysis["people"][-1], analysis["people"][0]
+            lead.update(start=0, end=144, on=[[0, 144]], area=.40)
+            other.update(start=12, end=72, on=[[12, 72]], area=.04, pick=1, role=1)
+            masks = np.zeros((144, 8, 16, 16), np.uint8)
+            masks[:, 7, 2:14, 4:12] = 1
+            masks[12:72, 4, 4:10, :2] = 1
+            path = Path(temp, analysis["tracks"])
+            np.savez_compressed(path, packed_masks=np.packbits(masks, axis=-1, bitorder="little"))
+            for role in (
+                "the girl in the main frame", "The main subject",
+                "The girl in the main frame. Do not change the background.",
+                "Do not move the camera! Replace the main person.",
+                "The main subject, but do not change the lighting.",
+                "The main person; leave everything else untouched.",
+            ):
+                result, submit = self.run_picked(None, temp, analysis, {"role": role},
+                                                 {"CHARACTER_RENDERER": "h3"})
+                self.assertEqual(result["render_mode"], "montage")
+                self.assertEqual(submit.call_args.args[2]["strategy"], {
+                    "mode": "montage", "tracks": analysis["tracks"],
+                    "labels": ({"track": 7, "start": 0, "end": 144, "role": 1},),
+                })
+            # Size must not override an ordinary description or a negated request.
+            for role in (
+                "the girl in blue", "not the main subject",
+                "The person next to the main subject. Do not change the background.",
+                "Do not replace the main person. Replace the singer.",
+                "Don't replace the main subject.",
+                "The main subject. Actually, not the main person.",
+                "The dancer, not the main character.",
+            ):
+                result, submit = self.run_picked(None, temp, analysis, {"role": role},
+                                                 {"CHARACTER_RENDERER": "h3"})
+                self.assertEqual(result["reason"], "multiple_matches")
+                submit.assert_not_called()
+            # The overlap itself matters, even if metadata suggests a clear winner.
+            masks[12:72, 4, :, :4] = 1
+            np.savez_compressed(path, packed_masks=np.packbits(masks, axis=-1, bitorder="little"))
+            result, submit = self.run_picked(None, temp, analysis, {"role": "the girl in the main frame"},
+                                             {"CHARACTER_RENDERER": "h3"})
+            self.assertEqual(result["reason"], "multiple_matches")
+            submit.assert_not_called()
+
+    def test_main_subject_does_not_switch_to_a_bystander_or_guess_without_masks(self):
+        with TemporaryDirectory() as temp:
+            analysis = self.picked_analysis(temp)
+            lead, other = analysis["people"][-1], analysis["people"][0]
+            lead.update(start=0, end=144, on=[[0, 144]])
+            other.update(start=0, end=144, on=[[0, 144]], role=1, pick=1)
+            path = Path(temp, analysis["tracks"])
+            masks = np.zeros((144, 8, 8, 1), np.uint8)
+            masks[:, 7] = 63
+            masks[:, 4] = 192
+            for case in ("equal", "overtakes", "absent", "missing"):
+                with self.subTest(case=case):
+                    lead["on"] = [[0, 140 if case == "absent" else 144]]
+                    masks[80, 7] = {"equal": 3, "overtakes": 1}.get(case, 63)
+                    if case == "missing":
+                        path.unlink()
+                    else:
+                        np.savez(path, packed_masks=masks)
+                    result, submit = self.run_picked(None, temp, analysis, {"role": "main girl"},
+                                                     {"CHARACTER_RENDERER": "h3"})
+                    self.assertEqual(result["reason"], "multiple_matches")
+                    submit.assert_not_called()
+
     def test_wan_description_conflict_stops_before_generation(self):
         with TemporaryDirectory() as temp, patch("worker.runpod_worker_handler.render_wan") as render:
             analysis = self.picked_analysis(temp)

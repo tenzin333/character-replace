@@ -241,6 +241,15 @@ def wan_models(profile):
         ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan_2.1_vae.safetensors", "vae", 253815318, "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"),
         ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/clip_vision/clip_vision_h.safetensors", "clip_vision", 1264219396, "64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161"),
         ("yzd-v/DWPose", "dw-ll_ucoco_384.onnx", "pose", 134399116, "724f4ff2439ed61afb86fb8a1951ec39c6220682803b4a8bd4f598cd913b1843"),
+        # Face swap after Wan. InsightFace models: non-commercial licence.
+        ("ezioruan/inswapper_128.onnx", "inswapper_128.onnx", "faceswap", 554253681, "e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af"),
+        ("deepghs/insightface", "buffalo_l/w600k_r50.onnx", "faceswap", 174383860, "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43"),
+        # Face enhancer after the swap (GFPGAN 1.4, Apache-2.0).
+        ("facefusion/models-3.0.0", "gfpgan_1.4.onnx", "faceswap", 340299087, "accc4757b26bdb89b32b4d3500d4f79c9dff97c1dd7c7104bf9dcb95e3311385"),
+        # Face parsing keeps hands, hair and balls in front of the face (MIT).
+        ("facefusion/models-3.0.0", "bisenet_resnet_34.onnx", "faceswap", 93632546, "4a0b8c958a3c938913bd06a8365dbb3c8761afba6ecbf0d14b3b1f77eb230c96"),
+        # XSeg occluder (DeepFaceLab, GPL-3.0): objects in front of or inside the face.
+        ("facefusion/models-3.0.0", "dfl_xseg.onnx", "faceswap", 70343569, "af105ae257170fdbc6a03460327b88d5c0b9a659aa4384fb8686ceead7294ad8"),
     )
 
 

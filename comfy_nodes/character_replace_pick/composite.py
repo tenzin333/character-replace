@@ -1,7 +1,63 @@
 """Restore the source scene around the generated character before encoding."""
 
+import cv2
+import numpy as np
 import torch
 import torch.nn.functional as F
+
+
+# Below this RGB distance (0-1 scale) the person's color and the color beyond
+# the rim cannot be told apart, and keeping the source pixel is invisible.
+DISTINCT = 0.05
+# Rim pixels at least this far from the beyond color toward the person's color
+# carry the person's clothing and are replaced.
+SPILL = 0.25
+
+
+def nearest_colors(rgb, seeds):
+    """Color of the nearest seed pixel for every pixel; None without seeds."""
+    if not seeds.any():
+        return None
+    _, labels = cv2.distanceTransformWithLabels((1 - seeds).astype(np.uint8), cv2.DIST_L2, 5,
+                                                labelType=cv2.DIST_LABEL_PIXEL)
+    lookup = np.zeros((labels.max() + 1, 3), np.float32)
+    lookup[labels[seeds]] = rgb[seeds]
+    return lookup[labels]
+
+
+def grow_matte(matte, pixels, source):
+    """Grow each frame's matte by up to `pixels` over the person's leftover rim.
+
+    A tracking matte stops a few pixels short of the person's soft, blurred
+    edge, so a rim of their original clothing survives outside it, at the
+    outline and around objects in front of them such as a ball. A rim pixel is
+    taken only when its source color leans toward the person's nearest color
+    rather than the color just beyond the rim. A hand, ball or other occluder
+    touching the matte keeps its own pixels.
+    """
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pixels + 1, 2 * pixels + 1))
+    frames = (matte.cpu().numpy() > 0.5).astype(np.uint8)
+    colors = source.cpu().numpy().astype(np.float32)
+    grown = frames.copy()
+    for index, frame in enumerate(frames):
+        reach = cv2.dilate(frame, kernel) > 0
+        rim = reach & (frame == 0)
+        if not rim.any():
+            continue
+        # The edge row of the matte is often blended; sample one pixel inside it.
+        inner = cv2.erode(frame, np.ones((3, 3), np.uint8))
+        person = nearest_colors(colors[index], (inner if inner.any() else frame) > 0)
+        beyond = nearest_colors(colors[index], ~reach)
+        if beyond is None:
+            grown[index][rim] = 1
+            continue
+        a, b, c = person[rim], beyond[rim], colors[index][rim]
+        span = a - b
+        length = (span * span).sum(axis=1)
+        toward = ((c - b) * span).sum(axis=1) / np.maximum(length, 1e-6)
+        take = (length > DISTINCT * DISTINCT) & (toward > SPILL)
+        grown[index][rim] = take.astype(np.uint8)
+    return torch.from_numpy(grown).to(matte.device, matte.dtype)
 
 
 class CharacterReplaceComposite:
@@ -9,14 +65,14 @@ class CharacterReplaceComposite:
     def INPUT_TYPES(cls):
         return {
             "required": {"source": ("IMAGE",), "render": ("IMAGE",), "mask": ("MASK",)},
-            "optional": {"second_mask": ("MASK",)},
+            "optional": {"second_mask": ("MASK",), "grow": ("INT", {"default": 0, "min": 0, "max": 32})},
         }
 
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "composite"
     CATEGORY = "Character Replace"
 
-    def composite(self, source, render, mask, second_mask=None):
+    def composite(self, source, render, mask, second_mask=None, grow=0):
         if source.shape != render.shape or mask.ndim != 3 or len(mask) != len(source):
             raise ValueError("Source, render and edit masks must cover the same clip.")
         if second_mask is not None and second_mask.shape != mask.shape:
@@ -34,6 +90,8 @@ class CharacterReplaceComposite:
                 matte = torch.maximum(matte, second_mask[part])
             matte = matte.to(source.device, torch.float32).unsqueeze(1)
             matte = F.interpolate(matte, size=source.shape[1:3], mode="nearest-exact")
+            if grow:
+                matte = grow_matte(matte[:, 0], grow, source[part]).unsqueeze(1)
             # Feather inward so the blend never extends beyond the edit region.
             coverage = F.avg_pool2d(matte, 2 * radius + 1, stride=1, padding=radius,
                                     count_include_pad=False)

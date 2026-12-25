@@ -122,6 +122,8 @@ def workflow(video, folder, total, edge, seed, clip, profile="fast"):
     negative = node(8, "CLIPTextEncode", clip=encoder, text="")
     vae = node(9, "VAELoader", vae_name="wan_2.1_vae.safetensors")
     vision = node(10, "CLIPVisionLoader", clip_name="clip_vision_h.safetensors")
+    # The whole reference: a head-only crop lost the outfit (v10 rendered the
+    # source's green socks). Face identity comes from the face swap instead.
     embedding = node(11, "CLIPVisionEncode", clip_vision=vision, image=["2", 3], crop="none")
     conditioning = node(12, "WanAnimateToVideo", positive=positive, negative=negative, vae=vae,
                         width=["2", 4], height=["2", 5], length=length, batch_size=1,
@@ -137,9 +139,12 @@ def workflow(video, folder, total, edge, seed, clip, profile="fast"):
                    scheduler="simple", denoise=1.0)
     trimmed = node(14, "TrimVideoLatent", samples=samples, trim_amount=["12", 3])
     decoded = node(15, "VAEDecode", samples=trimmed, vae=vae)
-    result = node(16, "CharacterReplaceComposite", source=source, render=decoded, mask=["2", 2])
+    # Grow the matte past the original person's blurred rim (2 px at 480p, 3 at 576p).
+    result = node(16, "CharacterReplaceComposite", source=source, render=decoded, mask=["2", 2],
+                  grow=max(1, round(edge / 200)))
+    # Swap the reference face onto the rendered track (inswapper). WAN_FACE_SWAP=0 turns it off.
     node(17, "CharacterPoseOutput", images=result, folder=folder, start=start, count=count,
-         skip=skip, poses=["2", 1])
+         skip=skip, poses=["2", 1], face_swap=os.environ.get("WAN_FACE_SWAP", "1") != "0")
     return graph
 
 

@@ -16,6 +16,9 @@ COPY comfy_nodes/ ./comfy_nodes/
 RUN test -f "$COMFYUI_DIR/main.py" \
     && PIP_CONSTRAINT=/opt/comfyui-runtime-constraints.txt \
        /opt/comfy-venv/bin/python ./scripts/runpod_bootstrap.py --install-only
+# Face swap and enhancer after Wan run on the GPU through ONNX Runtime (CUDA 13 build).
+RUN PIP_CONSTRAINT=/opt/comfyui-runtime-constraints.txt \
+       /opt/comfy-venv/bin/python -m pip install --no-cache-dir onnxruntime-gpu==1.32.0 onnx==1.18.0
 
 COPY requirements.txt .
 RUN /opt/handler-venv/bin/python -m pip install --no-cache-dir -r requirements.txt

@@ -61,6 +61,50 @@ class CompositeTests(unittest.TestCase):
             self.assertEqual(edge[23].item() == 1, height == 480)
             self.assertEqual(edge[30].item(), 1)
 
+    def test_grow_replaces_original_rim_but_keeps_foreground_objects(self):
+        # The original person wears blue; their soft edge leaves a blue rim
+        # just outside the tracked matte, on the outline and around a ball.
+        source = torch.zeros(1, 48, 48, 3)
+        source[0, 8:40, 8:40, 2] = 1
+        source[0, 20:28, 20:28] = 1  # A white ball in front of the person...
+        source[0, 19, 20:28, 2] = 1  # ...whose hole edge still shows blue.
+        source[0, 19, 20:28, :2] = 0
+        mask = torch.zeros(1, 48, 48)
+        mask[0, 10:38, 10:38] = 1
+        mask[0, 19:28, 20:28] = 0
+        # A skin-colored hand reaches in from the left edge, over the person.
+        hand = (slice(None), slice(30, 34), slice(0, 14))
+        source[hand] = torch.tensor([0.9, 0.6, 0.5])
+        mask[0, 30:34, :14] = 0
+        render = torch.full_like(source, 0.5)
+        plain, = self.compose(source, render, mask)
+        grown, = self.compose(source, render, mask, grow=3)
+        rim = (slice(None), slice(8, 10), slice(12, 36))
+        self.assertTrue(torch.equal(plain[rim], source[rim]))
+        self.assertFalse((grown[rim][..., 2] == 1).any())
+        # No blue is carried inward from the rim as backing color.
+        self.assertLess(grown[0, 12, 24, 2].item() - grown[0, 12, 24, 0].item(), 0.05)
+        # The blue ring around the ball goes; the ball itself stays.
+        self.assertFalse(torch.equal(grown[0, 19, 21:27], source[0, 19, 21:27]))
+        self.assertTrue(torch.equal(grown[:, 20:28, 20:28], source[:, 20:28, 20:28]))
+        # The hand is not eaten by the grow.
+        self.assertTrue(torch.equal(grown[hand], source[hand]))
+        self.assertTrue(torch.equal(grown[:, :5], source[:, :5]))
+        # A matte touching the frame edge grows without wrapping.
+        edge = torch.zeros(1, 48, 48)
+        edge[0, :, :6] = 1
+        source = torch.zeros(1, 48, 48, 3)
+        source[0, :, :8, 2] = 1
+        result, = self.compose(source, render, edge, grow=2)
+        self.assertTrue(torch.equal(result[:, :, 9:], source[:, :, 9:]))
+        self.assertFalse(torch.equal(result[:, :, 6:8], source[:, :, 6:8]))
+        # Where the person and what lies beyond look alike, nothing changes.
+        flat = torch.zeros(1, 48, 48, 3)
+        mask = torch.zeros(1, 48, 48)
+        mask[0, 10:38, 10:38] = 1
+        result, = self.compose(flat, render, mask, grow=3)
+        self.assertTrue(torch.equal(result[:, :9], flat[:, :9]))
+
     def test_rejects_misaligned_clip(self):
         source = torch.zeros(3, 8, 8, 3)
         with self.assertRaises(ValueError):

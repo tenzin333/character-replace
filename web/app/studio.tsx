@@ -11,6 +11,8 @@ import {
   VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "../lib/job-limits";
 import { PeoplePicker, type PeopleSelection } from "./candidate-picker";
+import { BoxPicker } from "./box-picker";
+import { restoredMarks, type Mark } from "../lib/box-marks";
 import { Icon } from "./icons";
 import { MediaPicker, videoDuration } from "./media-picker";
 import type { TargetHint } from "../lib/people-groups";
@@ -84,6 +86,9 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   const [uploaded, setUploaded] = useState<{ id: string; video: File; image: File } | null>(null);
   const [activeJobId, setActiveJobId] = useState("");
   const [restore, setRestore] = useState<{ video: File; targets: TargetHint[][] } | null>(null);
+  const [restoreMarks, setRestoreMarks] = useState<{ video: File; marks: Mark[] } | null>(null);
+  // How the person to replace is chosen: a box drawn on a frame, or an entry from the people scan.
+  const [pickMode, setPickMode] = useState<"box" | "list">("box");
   const token = session?.access_token;
   const reuseLoaded = useRef(false);
 
@@ -129,7 +134,10 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
       setVideo(files?.video ?? null); setImage(files?.image ?? null); setSourceDurationSeconds(files?.duration ?? null);
       setResolution(template.resolution); setDurationSeconds(template.durationSeconds); setStartSeconds(template.startSeconds);
       setDirection(template.role); setAcknowledgedPrompt(""); setConsent(false); setPeople(null); setUploaded(null); setActiveJobId("");
-      setRestore(files && template.targets ? { video: files.video, targets: template.targets } : null);
+      const marks = restoredMarks(template.targets);
+      setPickMode(template.targets && !marks.length ? "list" : "box");
+      setRestoreMarks(files && marks.length ? { video: files.video, marks } : null);
+      setRestore(files && template.targets && !marks.length ? { video: files.video, targets: template.targets } : null);
       setToast(files
         ? { text: "Previous settings loaded. Check them, confirm consent and generate.", tone: "success" }
         : { text: "Settings loaded, but the earlier files are gone. Add the video and image again.", tone: "warning" });
@@ -196,7 +204,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
             <div className="creation-column"><div className="section-title"><div><span className="step">01</span><h2>Source motion</h2></div><p>Upload a source video with audio. Select its output length below the preview.</p></div>
               <form onSubmit={submit} aria-busy={Boolean(busy)}><div className="media-grid"><MediaPicker kind="video" file={video} disabled={Boolean(busy)} sourceDuration={sourceDurationSeconds || undefined} part={{ start: startSeconds, duration: durationSeconds }} onPartChange={part => { setStartSeconds(part.start); setDurationSeconds(part.duration); }} onChange={(file, duration) => { setVideo(file); setDirection(""); setAcknowledgedPrompt(""); setSourceDurationSeconds(duration || null); setStartSeconds(0); if (duration) setDurationSeconds(Math.max(MIN_VIDEO_DURATION_SECONDS, Math.min(Math.floor(duration), MAX_OUTPUT_DURATION_SECONDS))); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /><MediaPicker kind="image" file={image} disabled={Boolean(busy)} onChange={file => { setImage(file); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /></div>
                 <div className="settings-row"><div className="setting-copy"><span className="step">02</span><div><h2>Output quality</h2><p>{durationSeconds} second clip</p></div></div><div className="output-settings"><fieldset className="resolution-options" disabled={Boolean(busy)}><legend className="sr-only">Output resolution</legend>{VIDEO_RESOLUTIONS.map(value => <label key={value} className={resolution === value ? "selected-option" : ""}><input type="radio" name="resolution" value={value} checked={resolution === value} onChange={() => setResolution(value)} /><span>{value}</span></label>)}</fieldset></div></div>
-                <div className="advanced is-open"><div className="advanced-content"><fieldset className="people-field" disabled={Boolean(busy)}><legend>Who should be replaced?</legend><small>Tick every entry that shows the person to replace. People you leave unticked stay as they are.</small><PeoplePicker video={video} startSeconds={startSeconds} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setPeople} restore={restore} /></fieldset><label>{targets ? "Describe the person (optional)" : "Describe the person"}<textarea name="role" rows={2} required={!targets} maxLength={MAX_CHARACTER_DIRECTION_LENGTH} placeholder="the lead dancer - person in a striped shirt" value={direction} onChange={event => { setDirection(event.currentTarget.value); setAcknowledgedPrompt(""); }} disabled={Boolean(busy)} /><small>{targets ? "Optional with people ticked above. " : "Use “role - appearance” when nobody is ticked above. "}{direction.length}/{MAX_CHARACTER_DIRECTION_LENGTH}</small></label></div></div>
+                <div className="advanced is-open"><div className="advanced-content"><fieldset className="people-field" disabled={Boolean(busy)}><legend>Who should be replaced?</legend><div className="pick-mode" role="radiogroup" aria-label="How to choose the person">{([["box", "Draw a box"], ["list", "Pick from list"]] as const).map(([value, label]) => <label key={value} className={pickMode === value ? "selected-option" : ""}><input type="radio" name="pick-mode" value={value} checked={pickMode === value} onChange={() => { setPeople(null); setPickMode(value); }} /><span>{label}</span></label>)}</div>{pickMode === "box" ? <BoxPicker video={video} startSeconds={startSeconds} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setPeople} restore={restoreMarks} /> : <><small>Tick every entry that shows the person to replace. People you leave unticked stay as they are.</small><PeoplePicker video={video} startSeconds={startSeconds} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setPeople} restore={restore} /></>}</fieldset><label>{targets ? "Describe the person (optional)" : "Describe the person"}<textarea name="role" rows={2} required={!targets} maxLength={MAX_CHARACTER_DIRECTION_LENGTH} placeholder="the lead dancer - person in a striped shirt" value={direction} onChange={event => { setDirection(event.currentTarget.value); setAcknowledgedPrompt(""); }} disabled={Boolean(busy)} /><small>{targets ? `Optional with ${pickMode === "box" ? "a box drawn" : "people ticked"} above. ` : `Use “role - appearance” when nobody is ${pickMode === "box" ? "marked" : "ticked"} above. `}{direction.length}/{MAX_CHARACTER_DIRECTION_LENGTH}</small></label></div></div>
                 {hasPromptWarning && <div className="notice prompt-warning">
                   <div role="status">
                     {hasNsfwTerms && <p>{NSFW_PROMPT_WARNING}</p>}

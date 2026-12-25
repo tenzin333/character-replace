@@ -83,6 +83,9 @@ class WanTests(unittest.TestCase):
                         self.assertIn(value, weights)
             control = graph["12"]["inputs"]
             self.assertEqual(control["continue_motion"], ["2", 6])
+            self.assertEqual(control["reference_image"], ["2", 3])
+            self.assertEqual(graph["11"]["inputs"]["image"], ["2", 3])
+            self.assertEqual(graph["16"]["inputs"]["grow"], 2)
             self.assertEqual(graph["16"]["inputs"]["mask"], ["2", 2])
             if profile != "fast":
                 self.assertEqual(control["face_video"], ["2", 7])
@@ -111,7 +114,8 @@ class WanTests(unittest.TestCase):
             folder = Path(directory) / "wan_test"
             folder.mkdir()
             for w, h in [(480, 848), (848, 480), (480, 480), (512, 640)]:
-                with self.subTest(size=(w, h)), patch.object(cv2.dnn, "readNetFromONNX"):
+                with (self.subTest(size=(w, h)), patch.object(cv2.dnn, "readNetFromONNX"),
+                      patch.object(wan, "detect", return_value=None)):
                     image = Image.new("RGB", (400, 500), "red")
                     image.paste("blue", (0, 0, 400, 50))
                     image.save(folder / "reference", format="PNG")
@@ -186,7 +190,7 @@ class WanTests(unittest.TestCase):
                 # Stand in for the sampler with the reference's center color.
                 control = graph["12"]["inputs"]
                 if args["replacement"]:
-                    faces, background, edit = inputs[7:]
+                    faces, background, edit = inputs[7:10]
                     self.assertEqual(faces.shape, (len(source), 512, 512, 3))
                     self.assertTrue(faces[1].any())
                     self.assertFalse(background[edit.bool()].any())
@@ -201,8 +205,9 @@ class WanTests(unittest.TestCase):
                 reference = inputs[control["reference_image"][1]]
                 render = reference[:, 16, 16].expand_as(source)
                 matte = inputs[graph["16"]["inputs"]["mask"][1]]
-                result, = composite.composite(source, render, matte)
-                torch.testing.assert_close(result[:, :, :16], source[:, :, :16], rtol=0, atol=0)
+                result, = composite.composite(source, render, matte, grow=graph["16"]["inputs"]["grow"])
+                # The matte grows by one pixel at this size; the enclosed hole stays.
+                torch.testing.assert_close(result[:, :, :15], source[:, :, :15], rtol=0, atol=0)
                 torch.testing.assert_close(
                     result[0, 16, 24], torch.tensor([1.0, 0.0, 0.0]), rtol=0, atol=0.03
                 )

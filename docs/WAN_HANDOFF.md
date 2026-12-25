@@ -1,5 +1,11 @@
 # Wan rendering handoff
 
+## Current H3 work
+
+The user switched production to H3 and prefers text descriptions. Keep H3 active. The Wan release notes below are historical. Local changes only, with no paid render or deployment.
+
+For explicit main-subject descriptions such as “the girl in the main frame”, the H3 handler now compares saved mask areas if matches overlap. One selected track must cover at least 90% of the clip and every frame with a competing match. It must always be larger and at least three times the size of each competitor in 90% of their shared frames. This is a prominence heuristic. It does not measure optical focus. H3 Montage consumes the winning track directly. Missing evidence or a changing lead still stops the job. Tests use synthetic saved tracks in `tests/test_runpod_worker_handler.py`.
+
 ## Start here
 
 - **Last verified production** — RunPod release 58, `thinlay/character-replace:v7`, Wan `replace`. The local worker `thinlay/character-replace:wan-selection-local` and web changes have not been deployed.
@@ -52,6 +58,56 @@ Rebuild the worker and model-loader together. The worker and its custom node mus
 The replacement profiles use one face stream. Frames with multiple selected tracks, insufficient landmarks or an off-mask face center receive a blank face input. Small joint movements are smoothed only across consecutive observations of the same track. Larger movements pass through. This preserves source coordinates for object contact. Body-proportion retargeting is still open because moving joints outside the fixed source silhouette can clip limbs. The five-frame overlap stays unchanged.
 
 ## Verification and next run
+
+### 2026-12-25 Draw-a-box picker (web only, not deployed)
+
+- Why: the browser scan (EfficientDet-Lite0 + MobileNet look) splits one person into several entries, so users fall back to the description, which can refuse with multiple matches.
+- What: "Who should be replaced?" now has "Draw a box" (default) and "Pick from list". `web/app/box-picker.tsx` lets the user pause on a frame of the chosen part and drag a box. Each box is sent as a normal `TargetHint` (`web/lib/box-marks.ts`) in one target, so worker v13 needs no change: SAM 3.1 seeds from the largest box and tracks forwards and backwards.
+- Extra boxes at other moments are optional checkpoints (max 8). With `MIN_AGREEMENT` 0.6, a drift to another person at a checkpoint makes picked tracking fall back to people analysis instead of rendering the wrong person. With one box nothing detects a drift.
+- Marks snap to the worker's 24 fps frames, are rounded so they pass `parseTargets` at the frame edge, and reset when the video or part changes. Reuse restores a single target of at most 8 hints as boxes; otherwise it uses the list as before.
+- Verified: `npm test` (40 pass, 6 new in `tests/box-marks.test.mjs`) and `npm run check`. Not verified: in a real browser, and a real one-box SAM run on a close-contact clip.
+
+### 2026-12-25 "More than one person matched the target at the same time" (diagnosis only)
+
+- Role: "the girl in the main frame who is lying on the bed". That exact message only comes from `select_render_strategy` with no `resolve_overlap`. That is the H3 description path in images up to v11, where the handler called `select_render_strategy(analysis)` directly.
+- v12 and v13 call `h3_description_target` instead. This role matches `_MAIN_SUBJECT` ("main frame") and has no exclusion, so the biggest-person tie-break runs. The Wan path always passes a resolver. So on v12 or v13 neither path can print this message, and the failed job ran an older image (likely before the v13 rollout).
+- If v13 still refuses, the message becomes "…without a clear main subject" (the H3 rule needs the girl in at least 90 % of frames and at least 3× bigger than the other person in at least 90 % of the frames they share) or "Different masks matched the description at frame N" (Wan). The reliable route then is picking her in the browser (targets → SAM 3.1 tracking), which skips description matching.
+
+### 2026-12-25 xy9 review: CLIP head crop reverted, occlusion-aware swap and rim (local v11, not built)
+
+`video/xy9.mp4` is byte-identical to `xy8.mp4`. The renderer template was on v10. The blue rim is gone, and faces and glasses are clean. Compared with xy7 (v8), the outfit regressed: the source player's green socks appear in nearly every frame, and dark bands sit at the knees and waist where the source kit's sock tops and shorts hem were. xy7 shows none of this. Of the v10 changes, only the CLIP Vision head crop affects Wan's generation. Swap, GFPGAN and matte grow all run afterwards. Inference, not shown: with only a face in CLIP, Wan lost the outfit cue and copied the scene's kit. Node 11 encodes the full fitted reference again (`["2", 3]`, as in v8), and the head-crop output is removed. Identity now comes from the face swap.
+
+The occlusion glitches (frames 46–49 and 57–59) have two separate causes:
+
+- **Face through the hand.** xy7 shows his hand solid in front of her face, and xy9 shows her face pasted over it. The swap assumed an unobstructed face. BiSeNet face parsing (`facefusion/models-3.0.0` `bisenet_resnet_34.onnx`, MIT) now maps the uncovered face on the frame before the swap, keeping skin, brows, eyes, glasses, nose and lips only. The swap and enhancer blend only there, so hands, the ball and hair strands stay in front. A face less than 70% uncovered within its landmark hull is left as Wan rendered it. Landmarks whose eye distance jumps more than 30% from the median of the track's neighbouring four frames on each side are treated as locked onto something else and skipped. Evidence: the real `swap_faces` on xy7 frames 40–62, with a deliberately coarse track that includes the hand, swapped 14 frames, skipped 4 as covered and 1 as unsteady. In the output the ball (56–57) and hand (58) stay in front, frame 59 is untouched, and the hair strands in 46–49 stay hair. Glasses appear only where Wan drew them (56–58 but not 46–49), because the swap and GFPGAN do not add glasses.
+- **Objects held in the lips.** A stock photo of a lollipop pressed into the lips failed with the parser alone. It labelled the candy as lips, and the swap redrew it as an open mouth. XSeg (`facefusion/models-3.0.0` `dfl_xseg.onnx`, DeepFaceLab, **GPL-3.0**) now also masks the blend, as FaceFusion's occlusion mask does. It runs on the swap's own aligned 128 px crop, resized to 256, as NHWC BGR. On Wan's soft frames XSeg keeps only 77–90% of a clear, uncovered face (xy7 frames 10, 20, 30), so it only shapes the blend. The parser alone decides the 70% covered rule; with XSeg included, 17 of 24 clear faces were wrongly skipped. Evidence with the real models: the photo keeps the candy and stick, and the lips still wrap the candy. 24 of 24 drawn-lollipop frames on xy7 were swapped with the lollipop intact. xy7 frames 40–62 are unchanged from the parser-only result.
+- **Faces cut off by the frame edge.** DWPose reported the photo's off-screen eyes at y = −14 with 0.97 confidence, and the swap pasted a band of the reference's glasses along the top. Faces with any of the five points outside the frame are now skipped.
+- Single-file runs of `tests/test_faceswap.py` hit a torch re-import error from the `sys.modules` patching. This was already the case before these changes. Run the whole suite with `unittest discover`.
+- **Blue ring around the ball.** The v10 grow skipped enclosed holes and grew blindly at the outline, so it could eat a thin occluder touching the edge. `grow_matte` now takes a rim pixel only when its source colour leans at least 25% from the colour just beyond the rim toward the person's nearest interior colour. It applies the same rule at the outline and around holes. The kit rim goes, while a hand or ball keeps its pixels. This has been verified only on synthetic frames, because the source and matte are not local.
+- Not addressed: the white blob beside the ball in frames 46–49 is Wan's own drawing of her top while the ball is blacked out of its input. It is generation quality, not compositing.
+
+139 Python tests passed. Rebuild as v11, plus model-loader-v6 for the parser (93,632,546 bytes) and XSeg (70,343,569 bytes), about 0.16 GB more on the volume. Run the loader before switching the renderer, because missing models fail worker startup. Licences: inswapper and buffalo_l are non-commercial, and XSeg is GPL-3.0. Review both before any commercial launch.
+
+### 2026-12-25 xy7 review: edge rim, glasses and GPU face pass (local v10, not pushed)
+
+`video/xy7.mp4` (576 × 1024, 96 frames, face swap on) showed a 4–6 px saturated blue line along the original player's outline (frame 20 at x 100–150: B 40–104 against a crowd near 10) and warped glasses in every face frame, frontal included.
+
+- **Edge rim.** Most likely cause: the tracking matte stops short of the original player's blurred edge. Their blue kit survives outside it, and the backing estimate pulls it inward. `CharacterReplaceComposite` takes an optional `grow`. The Wan graph passes `max(1, round(edge / 200))` (2 px at 480p, 3 at 576p). Enclosed holes, such as a ball in front of the player, are not grown into. H3 workflows keep `grow=0`. It is verified only on synthetic frames, since xy7's source and matte are not local.
+- **Glasses.** inswapper at 128 px ghosts glasses where the reference's and the render's frames disagree. GFPGAN 1.4 (`facefusion/models-3.0.0`, Apache-2.0) now redraws each swapped face at 512 px with FaceFusion's 80% blend, inside the track and face outline. A glasses-wearing reference taken from xy7 frame 88, applied to xy6's unswapped frames, gave intact glasses on downward (pitch about 2.2) and frontal frames. Mean ArcFace cosine was 0.06 before and 0.68 after. Faces with yaw above 0.6 eye distances are left as rendered.
+- **Speed.** ONNX Runtime is now `onnxruntime-gpu==1.32.0`, which runs on the image's CUDA 13.2 with a 4 GiB arena cap. 96 frames took 242 s on four CPU threads and 55 s on an RTX 4050 laptop GPU, most of it CPU DWPose. The CPU provider remains the fallback.
+- The manifest gains `gfpgan_1.4.onnx` (340,299,087 bytes), so run model-loader-v5 before v10. 138 Python tests passed.
+
+### 2026-12-25 face swap after Wan (local, not pushed)
+
+The user approved an InsightFace face swap pass and accepted its non-commercial licence. `CharacterPoseOutput` now swaps the reference face onto each saved frame (`comfy_nodes/character_replace_pick/faceswap.py`). DWPose finds the face on the rendered frame inside each selected track. inswapper_128 (`ezioruan/inswapper_128.onnx`) runs with the buffalo_l ArcFace embedding (`deepghs/insightface` `buffalo_l/w600k_r50.onnx`) on CPU through ONNX Runtime 1.22.0. The blend is limited to the track mask and a feathered landmark face outline, so pixels outside the track and the reference's hairline are never pasted. Wan's continuation tail stays unswapped. `WAN_FACE_SWAP=0` on the renderer turns it off. Both models are in every profile's manifest, so the shared volume needs a loader run before the new worker can start.
+
+Evidence: the real `swap_faces` ran on all 96 frames of `video/xy6.mp4` in a v8 container, with a full-frame mask and a bearded stand-in reference (the paired reference was unavailable). Faces were swapped on 89 frames. Mean ArcFace cosine to the reference rose from −0.01 to 0.53 (0.71 without the face outline, which pasted a dark hairline band). This score uses the same ArcFace model the swapper targets, so it favours the swap. Visual review showed the identity in every face-visible frame with no band. CPU time was about 1.05 seconds per frame with four threads. 136 Python tests passed. No GPU run or production track mask has been tested.
+
+### 2026-12-25 xy6.mp4 review and CLIP Vision head crop (local, not built)
+
+`video/xy6.mp4` (480 × 848, 96 frames) came from image v8, whose worker and node code matches `wan-selection-local`. Glasses, striped top and shorts carry through, but the face is about 45 px wide, roughly 6 × 6 VAE latents. The paired reference was not available, so likeness was judged by eye only.
+
+Evidence: `CLIPVisionEncode` with `crop="none"` resizes straight to 224 × 224 (`comfy/clip_model.py`, `clip_preprocess`). A 480 × 848 fitted portrait therefore reached CLIP squashed 1.77× horizontally, with a small face. `CharacterPoseInputs` now returns an eleventh output: a square head crop (2.5× the DWPose face-landmark extent) from the full-resolution reference, resized to 224. Node 11 encodes that crop instead. The VAE `reference_image` is unchanged. If no confident face is found, the fitted reference is used as before. All 130 Python tests passed. The crop has not been run with the real DWPose model or on a GPU. Hypothesis, not yet shown: a sharper face embedding improves likeness. The small output face size remains a hard limit at 480p.
 
 ### 2026-12-25 local candidate after release 58
 

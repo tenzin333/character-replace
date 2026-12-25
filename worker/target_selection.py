@@ -9,13 +9,16 @@ lies mostly inside that person's boxes at the moments both were seen.
 
 import math
 import os
+import re
 import zipfile
 from pathlib import Path
 
 import numpy as np
 
 from .render import JobFailed
-from .render_strategy import StrategySelectionFailed, confirmed_render_strategy, selection_candidates
+from .render_strategy import (
+    MultipleMatches, StrategySelectionFailed, confirmed_render_strategy, select_render_strategy, selection_candidates,
+)
 
 FRAMES_PER_SECOND = 24
 MAX_TARGETS = 10
@@ -261,6 +264,82 @@ def picked_appearances(analysis, targets, temp_dir):
             break
         owner.update(joined)
     return sorted(owner)
+
+
+_MAIN_SUBJECT = re.compile(
+    r"\b(?:main (?:frame|focus|subject|character|person|girl|woman|boy|man)|"
+    r"primary (?:subject|character|person)|in the foreground)\b", re.I)
+_EXCLUSION = re.compile(r"\b(?:not|except|beside|behind|next to|other than|excluding)\b|n['’]t\b", re.I)
+_DIRECTION_BREAK = re.compile(r"[.!?;]+|(?:,|\b(?:and|but))\s+(?=do not\b|don['’]t\b)", re.I)
+MIN_MAIN_PRESENCE = 0.90
+MIN_MAIN_AREA_RATIO = 3
+MIN_DOMINANT_SHARE = 0.90
+
+
+def h3_description_target(analysis, role):
+    """Use visual prominence only when the description asks for the main subject."""
+    # Only exclusions in a clause naming the main subject affect selection.
+    # If the description contradicts itself, keep the stricter matching path.
+    mentions = [part for part in _DIRECTION_BREAK.split(role) if _MAIN_SUBJECT.search(part)]
+    if not mentions or any(_EXCLUSION.search(part) for part in mentions):
+        return select_render_strategy(analysis)
+
+    def resolve(targets):
+        return _dominant_subject(analysis, targets, comfy_temp_directory())
+
+    return select_render_strategy(analysis, resolve_overlap=resolve)
+
+
+def _dominant_subject(analysis, targets, temp_dir):
+    # The reported area is a peak, possibly from a different shot. Compare
+    # actual mask areas only on frames where the candidates are together.
+    active = {}
+    for person in targets:
+        for start, end in person["on"]:
+            for frame in range(start, end):
+                active.setdefault(frame, set()).add(person["track"])
+    ambiguous = "More than one person matched without a clear main subject."
+    tracks = analysis.get("tracks")
+    if (not isinstance(tracks, str) or not re.fullmatch(r"h3_montage_people_\d+_\.npz", tracks)
+            or len(active) < MIN_MAIN_PRESENCE * analysis["frames"]):
+        raise MultipleMatches(ambiguous)
+    # Never switch to another person when the main subject disappears.
+    possible = set.intersection(*active.values()) & {p["track"] for p in targets if p["pick"]}
+    if not possible:
+        raise MultipleMatches(ambiguous)
+    shared = {t: ids for t, ids in active.items() if len(ids) > 1}
+    comparisons = {}
+    winner = None
+
+    def compare(frame, packed):
+        nonlocal winner
+        ids = shared[frame]
+        if max(ids) >= len(packed):
+            raise MultipleMatches(ambiguous)
+        sizes = {i: int(np.unpackbits(packed[i]).sum()) for i in ids}
+        if not min(sizes.values()):
+            raise MultipleMatches(ambiguous)
+        if winner is None:
+            winner = max(sizes, key=sizes.get)
+        if winner not in possible:
+            raise MultipleMatches(ambiguous)
+        for other in ids - {winner}:
+            if sizes[winner] <= sizes[other]:
+                raise MultipleMatches(ambiguous)
+            comparisons.setdefault(other, []).append(sizes[winner] >= MIN_MAIN_AREA_RATIO * sizes[other])
+
+    if shared:
+        try:
+            shape = _visit_masks(analysis, temp_dir, shared, compare)
+        except JobFailed as exc:
+            raise MultipleMatches("Cannot verify the main subject's masks.") from exc
+        if max(shared) >= shape[0]:
+            raise MultipleMatches(ambiguous)
+    else:
+        winner = next(iter(possible))  # Overlapping labels for the same track.
+    if any(sum(wins) < MIN_DOMINANT_SHARE * len(wins) for wins in comparisons.values()):
+        raise MultipleMatches(ambiguous)
+    return [p for p in targets if p["track"] == winner]
 
 
 def picked_render_strategy(analysis, targets, temp_dir):

@@ -19,8 +19,8 @@ from .memory import MemoryLog
 from .wan import description_target, render_wan
 from .picked_track import PickedTrackingFailed, picked_track_strategy, track_picked_people
 from .segments import plan_segments, render_segments
-from .render_strategy import MultipleMatches, RenderStrategy, StrategySelectionFailed, select_render_strategy
-from .target_selection import comfy_temp_directory, parse_targets, picked_render_strategy, tracks_shape
+from .render_strategy import MultipleMatches, RenderStrategy, StrategySelectionFailed
+from .target_selection import comfy_temp_directory, h3_description_target, parse_targets, picked_render_strategy, tracks_shape
 
 
 def log_analysis(analysis):
@@ -163,7 +163,7 @@ def handler(job):
                 elif renderer == "wan":
                     decision = description_target(analysis, comfy_temp_directory())
                 else:
-                    decision = select_render_strategy(analysis)
+                    decision = h3_description_target(analysis, render_inputs["role"])
             except StrategySelectionFailed as exc:
                 print("Render skipped:", public_id, "-", str(exc))
                 if isinstance(exc, MultipleMatches):

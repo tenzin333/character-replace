@@ -36,6 +36,9 @@ def select_render_strategy(analysis, *, require_tracks=False, resolve_overlap=No
                 "More than one person matched the target at the same time."
             )
         targets = resolve_overlap(targets)
+        # Advanced runs role matching again. Montage reuses the exact masks
+        # that resolved the ambiguity, even when only one target remains.
+        require_tracks = True
     covered = {
         frame
         for person in targets

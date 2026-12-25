@@ -12,6 +12,8 @@ from PIL import Image, ImageFilter, ImageOps
 
 import folder_paths
 
+from . import faceswap
+from .faceswap import five_points
 from .pose import detect, draw_pose, face_crop, stabilize
 
 
@@ -74,6 +76,102 @@ def fit_reference(image, width, height):
     return np.array(Image.composite(blurred, canvas, mask))
 
 
+def models():
+    return Path(os.environ.get("COMFY_MODELS_DIR", folder_paths.models_dir))
+
+
+def pose_net():
+    return cv2.dnn.readNetFromONNX(str(models() / "pose/dw-ll_ucoco_384.onnx"))
+
+
+# A face less than this share uncovered (hand, ball, hair) keeps Wan's face:
+# a swap there lands on whatever is in front of it.
+MIN_VISIBLE = 0.7
+# Eye distance this far from its neighbors' median means the landmarks locked
+# onto something else, such as a hand across the face.
+MAX_SCALE_JUMP = 0.3
+NEIGHBORS = 4
+
+
+def steady(distances, index, track_id):
+    """False when this frame's face size breaks from nearby frames of the track."""
+    nearby = [distances[(track_id, other)] for other in range(index - NEIGHBORS, index + NEIGHBORS + 1)
+              if other != index and (track_id, other) in distances]
+    if len(nearby) < 2:
+        return True
+    return abs(distances[(track_id, index)] / np.median(nearby) - 1) <= MAX_SCALE_JUMP
+
+
+def swap_faces(path, pixels, first):
+    """Swap the reference face onto each selected track in place. Returns the frames changed."""
+    net = pose_net()
+    with Image.open(path / "reference") as image:
+        reference = np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
+    kps = five_points(detect(net, reference, np.ones(reference.shape[:2], np.uint8)))
+    if kps is None:
+        print("Face swap skipped: no clear face in the reference image.", flush=True)
+        return 0
+    swapper = faceswap.load(str(models() / "faceswap/inswapper_128.onnx"),
+                            str(models() / "faceswap/w600k_r50.onnx"),
+                            str(models() / "faceswap/gfpgan_1.4.onnx"),
+                            str(models() / "faceswap/bisenet_resnet_34.onnx"),
+                            str(models() / "faceswap/dfl_xseg.onnx"))
+    latent = swapper.latent(swapper.embedding(reference, kps))
+    height, width = pixels.shape[1:3]
+    # Landmarks come from the rendered face, which is what gets replaced.
+    faces, distances, last = {}, {}, {}
+    for index, frame in enumerate(pixels):
+        file = path / f"{first + index}.npz"
+        if not file.exists():
+            last = {}
+            continue
+        with np.load(file) as data:
+            packed, tracks = data["masks"], data["tracks"]
+        current = {}
+        for track_id, track in zip(tracks, packed, strict=True):
+            mask = cv2.resize(np.unpackbits(track, axis=-1, bitorder="little"), (width, height),
+                              interpolation=cv2.INTER_NEAREST)
+            points = detect(net, frame, mask)
+            current[track_id] = points
+            points = stabilize(points, last.get(track_id), min(width, height))
+            target = five_points(points)
+            if target is None:
+                continue
+            # A face cut off by the frame edge gets guessed landmarks off-screen.
+            if not ((target >= 0).all() and (target[:, 0] < width).all() and (target[:, 1] < height).all()):
+                continue
+            x, y = np.rint(target[:3].mean(axis=0)).astype(int)
+            if not mask[y, x]:
+                continue
+            face = points[23:91]
+            faces.setdefault(index, []).append((track_id, mask, target, face[face[:, 2] >= 0.3, :2]))
+            distances[(track_id, index)] = float(np.linalg.norm(target[1] - target[0]))
+        last = current
+    changed = covered = jumped = 0
+    for index, found in sorted(faces.items()):
+        frame = result = pixels[index]
+        for track_id, mask, target, outline in found:
+            if not steady(distances, index, track_id):
+                jumped += 1
+                continue
+            parts = swapper.face_parts(frame, target)
+            # XSeg runs soft on Wan's frames (77-90% of a clear face), so the
+            # parser alone decides whether the face is mostly hidden.
+            if faceswap.coverage(parts, outline) < MIN_VISIBLE:
+                covered += 1
+                continue
+            region = mask * parts * swapper.unoccluded(frame, target)
+            result = swapper.swap(result, target, latent, region, outline)
+            # The swap keeps the rendered pose, so the same landmarks align the enhancer.
+            result = swapper.enhance(result, target, region, outline)
+        if result is not frame:
+            pixels[index] = result
+            changed += 1
+    print(f"Face swap: {changed}/{len(pixels)} frames; {covered} covered and {jumped} unsteady faces "
+          "left as rendered.", flush=True)
+    return changed
+
+
 class CharacterPoseInputs:
     @classmethod
     def INPUT_TYPES(cls):
@@ -87,15 +185,16 @@ class CharacterPoseInputs:
 
     def prepare(self, frames, folder, start, length, edge, replacement=False):
         path = workspace(folder)
-        model_dir = Path(os.environ.get("COMFY_MODELS_DIR", folder_paths.models_dir))
-        net = cv2.dnn.readNetFromONNX(str(model_dir / "pose/dw-ll_ucoco_384.onnx"))
+        net = pose_net()
         _, h, w, _ = frames.shape
         scale = edge / min(h, w)
         width, height = (max(16, round(dim * scale / 16) * 16) for dim in (w, h))
         if width * height > 4096 * 2160:
             raise ValueError("Video aspect ratio exceeds the Wan rendering limit.")
         with Image.open(path / "reference") as image:
-            reference = torch.from_numpy(fit_reference(image, width, height)).float()[None] / 255
+            original = ImageOps.exif_transpose(image).convert("RGB")
+        fitted = fit_reference(original, width, height)
+        reference = torch.from_numpy(fitted).float()[None] / 255
         source = torch.empty((length, height, width, 3))
         poses = torch.zeros_like(source)
         masks = torch.zeros((length, height, width))
@@ -138,25 +237,28 @@ class CharacterPoseOutput:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"images": ("IMAGE",), "folder": ("STRING",), "start": ("INT",),
-                             "count": ("INT",), "skip": ("INT",), "poses": ("IMAGE",)}}
+                             "count": ("INT",), "skip": ("INT",), "poses": ("IMAGE",)},
+                "optional": {"face_swap": ("BOOLEAN", {"default": False})}}
 
     OUTPUT_NODE = True
     RETURN_TYPES = ()
     FUNCTION = "save"
     CATEGORY = "Character Replace"
 
-    def save(self, images, folder, start, count, skip, poses):
+    def save(self, images, folder, start, count, skip, poses, face_swap=False):
         path = workspace(folder)
         frames = images[skip:skip + count]
         if len(frames) != count:
             raise ValueError("Wan returned a short clip.")
+        pixels = (frames.cpu().numpy().clip(0, 1) * 255).round().astype(np.uint8)
+        swapped = swap_faces(path, pixels, start + skip) if face_swap else 0
         with (path / "output.rgb").open("ab" if start else "wb") as output:
-            for frame in frames:
-                (frame.cpu().numpy().clip(0, 1) * 255).round().astype(np.uint8).tofile(output)
+            pixels.tofile(output)
+        # Wan continues from its own frames, so its conditioning stays unswapped.
         tail = images[skip + count - 5:skip + count]
         np.save(path / "tail.npy", (tail.cpu().numpy().clip(0, 1) * 255).round().astype(np.uint8))
         name = f"summary_{start}.json"
         summary = {"width": images.shape[2], "height": images.shape[1], "frames": count,
-                   "poses": int(poses[skip:skip + count].any(dim=(1, 2, 3)).sum())}
+                   "poses": int(poses[skip:skip + count].any(dim=(1, 2, 3)).sum()), "faces": swapped}
         (path / name).write_text(json.dumps(summary), encoding="utf-8")
         return {"ui": {"files": [{"filename": name, "subfolder": folder, "type": "temp"}]}}
