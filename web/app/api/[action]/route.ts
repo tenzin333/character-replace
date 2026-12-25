@@ -1,6 +1,6 @@
 import {
   acceptTerms, dashboard, deleteMedia, download, playback, prepareUpload, reportAbuse, resolveReport,
-  reviewJob, reviewQueue, submitJob, suspendAccount,
+  reuseJob, reviewJob, reviewQueue, submitJob, suspendAccount,
 } from "../../../lib/jobs";
 import { checkout, stripeWebhook } from "../../../lib/payments";
 import { listAppeals, reviewAppeal, submitAppeal } from "../../../lib/moderation";
@@ -13,7 +13,7 @@ type Handler = (request: Request) => Promise<Response>;
 const reads = new Map<string, Handler>([["dashboard", dashboard], ["review", reviewQueue], ["appeals", listAppeals]]);
 const writes = new Map<string, Handler>([
   ["accept-terms", acceptTerms], ["prepare-upload", prepareUpload], ["jobs", submitJob],
-  ["download", download], ["playback", playback], ["delete-media", deleteMedia], ["review", reviewJob], ["report", reportAbuse], ["resolve-report", resolveReport],
+  ["download", download], ["playback", playback], ["delete-media", deleteMedia], ["reuse", reuseJob], ["review", reviewJob], ["report", reportAbuse], ["resolve-report", resolveReport],
   ["suspend", suspendAccount], ["checkout", checkout], ["stripe-webhook", stripeWebhook],
   ["runpod-webhook", runpodWebhook],
   ["appeal", submitAppeal], ["appeals", reviewAppeal],

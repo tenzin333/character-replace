@@ -1,5 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
+ENV CHARACTER_RENDERER=wan
 RUN pip install --no-cache-dir runpod
 COPY scripts/runpod_bootstrap.py scripts/runpod_model_loader.py ./scripts/
 CMD ["python", "-u", "-m", "scripts.runpod_model_loader"]

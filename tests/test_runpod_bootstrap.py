@@ -59,6 +59,26 @@ class RunpodBootstrapTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "prompt patch needs updating"):
                 bootstrap.patch_prompts(root)
 
+    def test_openjutsu_margin_patches_apply_once_and_refuse_changed_upstream_code(self):
+        files = {}
+        for relative, original, replacement in bootstrap.OPENJUTSU_MARGIN_PATCHES:
+            files.setdefault(relative, []).append((original, replacement))
+        with TemporaryDirectory() as root:
+            for relative, patches in files.items():
+                path = Path(root, relative)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("before\n" + "middle\n".join(o for o, _ in patches) + "after\n", encoding="utf-8")
+            bootstrap.patch_openjutsu_margins(root)
+            patched = {relative: Path(root, relative).read_text(encoding="utf-8") for relative in files}
+            bootstrap.patch_openjutsu_margins(root)
+            for relative, patches in files.items():
+                self.assertEqual(patched[relative], "before\n" + "middle\n".join(r for _, r in patches) + "after\n")
+                self.assertEqual(Path(root, relative).read_text(encoding="utf-8"), patched[relative])
+            relative = bootstrap.OPENJUTSU_MARGIN_PATCHES[0][0]
+            Path(root, relative).write_text("rewritten upstream\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "mask margin patch needs updating"):
+                bootstrap.patch_openjutsu_margins(root)
+
     def test_upgrades_a_tracker_patched_by_an_earlier_build(self):
         relative, _, replacement = bootstrap.MEMORY_PATCHES[0]
         files = {}

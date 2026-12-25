@@ -161,6 +161,42 @@ export function parseTargets(value: unknown, durationSeconds: number): TargetHin
   return valid ? value as TargetHint[][] : null;
 }
 
+// A saved hint matches a sighting within this many seconds of it.
+const RESTORE_SECONDS = 0.5;
+// A person matches a saved target when their boxes overlap the hints this much on average.
+const RESTORE_IOU = 0.3;
+
+/**
+ * The ids of the people in a new scan who are the saved targets of an earlier job on the same video
+ * and part, matched by where their boxes sit over time. Each person matches at most one target.
+ */
+export function matchTargets(people: Person[], targets: TargetHint[][]): number[] {
+  const pairs: { score: number; person: number; target: number }[] = [];
+  targets.forEach((hints, target) => {
+    for (const person of people) {
+      let total = 0;
+      for (const [t, ...box] of hints) {
+        let best = 0;
+        for (const sighting of person.sightings) {
+          if (Math.abs(sighting.t - t) <= RESTORE_SECONDS) best = Math.max(best, iou(sighting.box, box as Box));
+        }
+        total += best;
+      }
+      const score = hints.length ? total / hints.length : 0;
+      if (score >= RESTORE_IOU) pairs.push({ score, person: person.id, target });
+    }
+  });
+  pairs.sort((left, right) => right.score - left.score);
+  const chosen = new Set<number>();
+  const done = new Set<number>();
+  for (const { person, target } of pairs) {
+    if (chosen.has(person) || done.has(target)) continue;
+    chosen.add(person);
+    done.add(target);
+  }
+  return [...chosen];
+}
+
 /**
  * Whether the scan saw exactly one listed person and no one else in the rendered part, not even briefly
  * or small. Then the worker can skip its own people analysis; anything else seen keeps it.

@@ -12,7 +12,8 @@ import {
 } from "../lib/job-limits";
 import { PeoplePicker, type PeopleSelection } from "./candidate-picker";
 import { Icon } from "./icons";
-import { MediaPicker } from "./media-picker";
+import { MediaPicker, videoDuration } from "./media-picker";
+import type { TargetHint } from "../lib/people-groups";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -20,9 +21,11 @@ const auth = url && key ? createClient(url, key) : null;
 const bucket = process.env.NEXT_PUBLIC_SUPABASE_MEDIA_BUCKET || "character-media";
 const statusLabels: Record<string, string> = { input_review: "Review paused", pending: "Queued", submitting: "Adding to queue", in_progress: "Generating", output_review: "Review paused", completed: "Ready", failed: "Failed" };
 
-type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null };
+type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; start_seconds: number; role: string; people_count: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null };
 type Dashboard = { credits: number; accepted: boolean; admin: boolean; packCredits: number | null; jobs: Job[] };
 type Upload = { path: string; token: string };
+/** A past job's inputs, from the reuse endpoint. */
+type Template = { role: string; resolution: VideoResolution; durationSeconds: number; startSeconds: number; targets: TargetHint[][] | null; media: { video: string; image: string; videoName: string; imageName: string } | null };
 type Report = { id: string; status: string | null; job_reference: string | null; email: string; description: string; owner_id: string | null; revoked_at: string | null };
 type Review = { reports: Report[] };
 type AuthMode = "sign-in" | "sign-up";
@@ -80,7 +83,9 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [uploaded, setUploaded] = useState<{ id: string; video: File; image: File } | null>(null);
   const [activeJobId, setActiveJobId] = useState("");
+  const [restore, setRestore] = useState<{ video: File; targets: TargetHint[][] } | null>(null);
   const token = session?.access_token;
+  const reuseLoaded = useRef(false);
 
   useEffect(() => {
     if (!auth) { setReady(true); return; }
@@ -98,6 +103,38 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
     void poll(); const timer = window.setInterval(() => void poll(), 7000);
     return () => { stopped = true; window.clearInterval(timer); };
   }, [token]);
+
+  // /studio?reuse=<id> refills the form from that earlier generation.
+  useEffect(() => {
+    if (!token || initialView !== "studio" || reuseLoaded.current) return;
+    const id = new URLSearchParams(window.location.search).get("reuse");
+    if (!id) return;
+    reuseLoaded.current = true;
+    window.history.replaceState(null, "", "/studio");
+    void perform("Loading previous settings...", async () => {
+      const template = await api<Template>(token, "reuse", { id });
+      let files: { video: File; image: File; duration: number } | null = null;
+      if (template.media) {
+        const fetchFile = async (link: string, name: string) => {
+          const response = await fetch(link);
+          if (!response.ok) throw new Error("The earlier files could not be loaded.");
+          const blob = await response.blob();
+          return new File([blob], name, { type: blob.type });
+        };
+        try {
+          const [video, image] = await Promise.all([fetchFile(template.media.video, template.media.videoName), fetchFile(template.media.image, template.media.imageName)]);
+          files = { video, image, duration: await videoDuration(video) };
+        } catch { files = null; }
+      }
+      setVideo(files?.video ?? null); setImage(files?.image ?? null); setSourceDurationSeconds(files?.duration ?? null);
+      setResolution(template.resolution); setDurationSeconds(template.durationSeconds); setStartSeconds(template.startSeconds);
+      setDirection(template.role); setAcknowledgedPrompt(""); setConsent(false); setPeople(null); setUploaded(null); setActiveJobId("");
+      setRestore(files && template.targets ? { video: files.video, targets: template.targets } : null);
+      setToast(files
+        ? { text: "Previous settings loaded. Check them, confirm consent and generate.", tone: "success" }
+        : { text: "Settings loaded, but the earlier files are gone. Add the video and image again.", tone: "warning" });
+    });
+  }, [token, initialView]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeJob = useMemo(() => {
     const jobs = dashboard?.jobs || [];
@@ -136,7 +173,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   const held = heldCredits > 0;
   const blocked = !dashboard?.accepted || (dashboard.credits + heldCredits < creditCost);
   const submitHint = !token ? "Sign in to generate" : !dashboard ? "Checking account..." : held ? "Starting this closes the previous review job and returns its reserved credits" : dashboard.credits < creditCost ? `${creditCost} credits required` : "Failed generations return all reserved credits";
-  const clearDraft = () => { setVideo(null); setImage(null); setDirection(""); setAcknowledgedPrompt(""); setResolution("480p"); setDurationSeconds(6); setStartSeconds(0); setSourceDurationSeconds(null); setConsent(false); setPeople(null); setUploaded(null); setActiveJobId(""); };
+  const clearDraft = () => { setVideo(null); setImage(null); setDirection(""); setAcknowledgedPrompt(""); setResolution("480p"); setDurationSeconds(6); setStartSeconds(0); setSourceDurationSeconds(null); setConsent(false); setPeople(null); setUploaded(null); setActiveJobId(""); setRestore(null); };
 
   return <div className={`app-shell${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
     <aside className="sidebar"><div className="sidebar-top"><Link className="brand" href="/" aria-label="Riborn home"><span className="brand-mark"><Icon name="brand" size={19} /></span><strong>Riborn.</strong></Link><button type="button" className="icon-button sidebar-toggle" aria-label={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"} onClick={() => setSidebarCollapsed(value => !value)}><Icon name="panel" size={17} /></button></div>
@@ -159,7 +196,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
             <div className="creation-column"><div className="section-title"><div><span className="step">01</span><h2>Source motion</h2></div><p>Upload a source video with audio. Select its output length below the preview.</p></div>
               <form onSubmit={submit} aria-busy={Boolean(busy)}><div className="media-grid"><MediaPicker kind="video" file={video} disabled={Boolean(busy)} sourceDuration={sourceDurationSeconds || undefined} part={{ start: startSeconds, duration: durationSeconds }} onPartChange={part => { setStartSeconds(part.start); setDurationSeconds(part.duration); }} onChange={(file, duration) => { setVideo(file); setDirection(""); setAcknowledgedPrompt(""); setSourceDurationSeconds(duration || null); setStartSeconds(0); if (duration) setDurationSeconds(Math.max(MIN_VIDEO_DURATION_SECONDS, Math.min(Math.floor(duration), MAX_OUTPUT_DURATION_SECONDS))); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /><MediaPicker kind="image" file={image} disabled={Boolean(busy)} onChange={file => { setImage(file); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /></div>
                 <div className="settings-row"><div className="setting-copy"><span className="step">02</span><div><h2>Output quality</h2><p>{durationSeconds} second clip</p></div></div><div className="output-settings"><fieldset className="resolution-options" disabled={Boolean(busy)}><legend className="sr-only">Output resolution</legend>{VIDEO_RESOLUTIONS.map(value => <label key={value} className={resolution === value ? "selected-option" : ""}><input type="radio" name="resolution" value={value} checked={resolution === value} onChange={() => setResolution(value)} /><span>{value}</span></label>)}</fieldset></div></div>
-                <div className="advanced is-open"><div className="advanced-content"><fieldset className="people-field" disabled={Boolean(busy)}><legend>Who should be replaced?</legend><small>Tick every entry that shows the person to replace. People you leave unticked stay as they are.</small><PeoplePicker video={video} startSeconds={startSeconds} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setPeople} /></fieldset><label>{targets ? "Describe the person (optional)" : "Describe the person"}<textarea name="role" rows={2} required={!targets} maxLength={MAX_CHARACTER_DIRECTION_LENGTH} placeholder="the lead dancer - person in a striped shirt" value={direction} onChange={event => { setDirection(event.currentTarget.value); setAcknowledgedPrompt(""); }} disabled={Boolean(busy)} /><small>{targets ? "Optional with people ticked above. " : "Use “role - appearance” when nobody is ticked above. "}{direction.length}/{MAX_CHARACTER_DIRECTION_LENGTH}</small></label></div></div>
+                <div className="advanced is-open"><div className="advanced-content"><fieldset className="people-field" disabled={Boolean(busy)}><legend>Who should be replaced?</legend><small>Tick every entry that shows the person to replace. People you leave unticked stay as they are.</small><PeoplePicker video={video} startSeconds={startSeconds} durationSeconds={durationSeconds} disabled={Boolean(busy)} onChange={setPeople} restore={restore} /></fieldset><label>{targets ? "Describe the person (optional)" : "Describe the person"}<textarea name="role" rows={2} required={!targets} maxLength={MAX_CHARACTER_DIRECTION_LENGTH} placeholder="the lead dancer - person in a striped shirt" value={direction} onChange={event => { setDirection(event.currentTarget.value); setAcknowledgedPrompt(""); }} disabled={Boolean(busy)} /><small>{targets ? "Optional with people ticked above. " : "Use “role - appearance” when nobody is ticked above. "}{direction.length}/{MAX_CHARACTER_DIRECTION_LENGTH}</small></label></div></div>
                 {hasPromptWarning && <div className="notice prompt-warning">
                   <div role="status">
                     {hasNsfwTerms && <p>{NSFW_PROMPT_WARNING}</p>}
@@ -323,8 +360,8 @@ function HistoryPage({ dashboard, token, busy, onAuth, onPerform, onRefresh, onT
         return <article key={job.id} className={`history-item${selected.has(job.id) ? " selected-history-item" : ""}`}>
           <input className="history-checkbox" type="checkbox" aria-label={`Select ${job.resolution} creation from ${new Date(job.created_at).toLocaleString()}`} checked={selected.has(job.id)} disabled={!canSelect || Boolean(busy)} onChange={() => toggle(job.id)} />
           <div className="history-preview">{job.status === "completed" && !job.revoked_at && !job.media_deleted_at ? <ResultPlayer token={token} jobId={job.id} /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={20} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span></div>}</div>
-          <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span><h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString()} · {job.duration_seconds} seconds</p>{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
-          <div className="history-actions">{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
+          <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span><h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString()} · {job.duration_seconds} seconds{job.start_seconds ? ` from ${Math.floor(job.start_seconds / 60)}:${String(job.start_seconds % 60).padStart(2, "0")}` : ""}</p>{(job.role || job.people_count > 0) && <p className="history-description" title={job.role}>{job.people_count > 0 && <span>{job.people_count} {job.people_count === 1 ? "person" : "people"} picked{job.role ? " · " : ""}</span>}{job.role}</p>}{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
+          <div className="history-actions">{!job.media_deleted_at && <Link className="button-link reuse-link" href={`/studio?reuse=${job.id}`} title="Start a new generation with these same files and settings"><Icon name="sparkle" size={15} /> Reuse settings</Link>}{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
         </article>;
       })}</div>
     </>}

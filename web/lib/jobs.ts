@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
 import {
-  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS,
+  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, MULTIPLE_MATCHES_ERROR,
   MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
@@ -46,6 +46,9 @@ export async function dashboard(request: Request) {
        COALESCE(to_jsonb(character_jobs)->>'resolution', '480p') AS resolution,
        COALESCE((to_jsonb(character_jobs)->>'duration_seconds')::int, 6) AS duration_seconds,
        COALESCE((to_jsonb(character_jobs)->>'credit_cost')::int, 1) AS credit_cost,
+       COALESCE((to_jsonb(character_jobs)->>'start_seconds')::int, 0) AS start_seconds,
+       CASE WHEN role = $6 AND target_hints IS NOT NULL THEN '' ELSE role END AS role,
+       COALESCE(jsonb_array_length(target_hints), 0) AS people_count,
        created_at, started_at, completed_at, revoked_at, media_deleted_at,
        CASE WHEN status IN ('submitting', 'pending') THEN 1 + (
          SELECT count(*) FROM character_jobs queued
@@ -53,10 +56,10 @@ export async function dashboard(request: Request) {
            AND (queued.created_at, queued.id) < (character_jobs.created_at, character_jobs.id)
        ) END AS queue_position,
        (status = 'failed' AND error IS NOT DISTINCT FROM $2::text) AS submission_rejected,
-       CASE WHEN status = 'failed' AND error IN ($3, $4) THEN error END AS target_error,
+       CASE WHEN status = 'failed' AND error IN ($3, $4, $5) THEN error END AS target_error,
        moderation_reason, appealed_at, appeal_decision
      FROM character_jobs WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT 40`,
-    [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR],
+    [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR, MULTIPLE_MATCHES_ERROR, DEFAULT_PICKED_ROLE],
   );
   const credits = settled
     ? (await database().query("SELECT credits FROM beta_accounts WHERE id = $1", [user.id])).rows[0].credits
@@ -201,6 +204,36 @@ export async function submitJob(request: Request) {
     ...(onlyPerson ? { only_person: true } : {}),
   });
   return json({ id, status }, 202);
+}
+
+/** A past job's inputs, so the owner can start a new generation from them instead of from scratch. */
+export async function reuseJob(request: Request) {
+  const user = await account(request, { terms: true });
+  const { id } = await body(request);
+  const { rows: [row] } = await database().query(
+    `SELECT role, video_path, image_path, media_deleted_at, target_hints,
+       COALESCE(to_jsonb(character_jobs)->>'resolution', '480p') AS resolution,
+       COALESCE((to_jsonb(character_jobs)->>'duration_seconds')::int, 6) AS duration_seconds,
+       COALESCE((to_jsonb(character_jobs)->>'start_seconds')::int, 0) AS start_seconds
+     FROM character_jobs WHERE public_id = $1 AND owner_id = $2`,
+    [reference(id), user.id],
+  );
+  if (!row) throw new ApiError(404, "This creation is unavailable.");
+  const targets = Array.isArray(row.target_hints) && row.target_hints.length ? row.target_hints : null;
+  // The placeholder stands in for an empty description when people were picked.
+  const role = row.role === DEFAULT_PICKED_ROLE && targets ? "" : row.role || "";
+  let media: { video: string; image: string } | null = null;
+  if (!row.media_deleted_at) {
+    try {
+      const [video, image] = await Promise.all([signedRead(row.video_path, false, 300), signedRead(row.image_path, false, 300)]);
+      media = { video, image };
+    } catch { media = null; }
+  }
+  const name = (path: string) => path.split("/").pop() || path;
+  return json({
+    role, resolution: row.resolution, durationSeconds: row.duration_seconds, startSeconds: row.start_seconds, targets,
+    media: media && { ...media, videoName: name(row.video_path), imageName: name(row.image_path) },
+  });
 }
 
 const DEFAULT_PICKED_ROLE = "the selected person";

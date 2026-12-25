@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { onlyPersonSeen, targetHints, type TargetHint } from "../lib/people-groups";
+import { useEffect, useRef, useState } from "react";
+import { matchTargets, onlyPersonSeen, targetHints, type TargetHint } from "../lib/people-groups";
 import { scanPeople, type ScanResult } from "./people-scan";
 
 type Props = {
@@ -12,6 +12,8 @@ type Props = {
   disabled: boolean;
   /** The chosen people's hints, or null when nobody is chosen or the scan is unavailable. */
   onChange: (selection: PeopleSelection | null) => void;
+  /** People picked in an earlier job on this same video file: ticked again after its first scan. */
+  restore?: { video: File; targets: TargetHint[][] } | null;
 };
 
 /** onlyPerson: the one chosen person is the only person seen at all in the rendered part. */
@@ -31,10 +33,13 @@ function timecode(value: number) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
-export function PeoplePicker({ video, startSeconds, durationSeconds, disabled, onChange }: Props) {
+export function PeoplePicker({ video, startSeconds, durationSeconds, disabled, onChange, restore }: Props) {
   const [scan, setScan] = useState<Scan>({ state: "idle" });
   const [selected, setSelected] = useState<number[]>([]);
   const [attempt, setAttempt] = useState(0);
+  // Applied once, to the first finished scan of the restored file.
+  const pending = useRef<Props["restore"]>(null);
+  useEffect(() => { pending.current = restore ?? null; }, [restore]);
 
   useEffect(() => {
     setSelected([]);
@@ -43,7 +48,14 @@ export function PeoplePicker({ video, startSeconds, durationSeconds, disabled, o
     setScan({ state: "scanning", progress: 0 });
     const timer = setTimeout(() => {
       scanPeople(video, { start: startSeconds, length: durationSeconds }, progress => setScan({ state: "scanning", progress }), controller.signal)
-        .then(result => setScan({ state: "done", ...result }))
+        .then(result => {
+          setScan({ state: "done", ...result });
+          const saved = pending.current;
+          if (saved && saved.video === video) {
+            pending.current = null;
+            setSelected(matchTargets(result.people.filter(person => person.firstSeconds <= durationSeconds), saved.targets));
+          }
+        })
         .catch(error => {
           if (controller.signal.aborted) return;
           setScan({ state: "failed", message: error instanceof Error ? error.message : "People detection is unavailable." });

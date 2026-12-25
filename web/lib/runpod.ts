@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { TARGET_UNCONFIRMED_ERROR, type VideoResolution } from "./job-limits";
+import { MULTIPLE_MATCHES_ERROR, TARGET_UNCONFIRMED_ERROR, type VideoResolution } from "./job-limits";
 import type { TargetHint } from "./people-groups";
 
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
@@ -109,7 +109,8 @@ export function renderOutcome(payload: unknown, expectedPath: string): RenderOut
     const output = "output" in payload ? payload.output : null;
     if (output && typeof output === "object" && "failure_code" in output
         && output.failure_code === "target_unconfirmed") {
-      return { status: "failed", error: TARGET_UNCONFIRMED_ERROR };
+      const multiple = "reason" in output && output.reason === "multiple_matches";
+      return { status: "failed", error: multiple ? MULTIPLE_MATCHES_ERROR : TARGET_UNCONFIRMED_ERROR };
     }
     if (!output || typeof output !== "object" || !("result_path" in output) || output.result_path !== expectedPath) {
       return { status: "failed", error: "The renderer returned no usable output." };

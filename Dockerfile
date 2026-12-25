@@ -2,6 +2,7 @@ FROM runpod/comfyui:2.5.0-comfyuiv0.45.0-cuda13.2
 
 WORKDIR /app
 ENV COMFYUI_DIR=/opt/comfyui-baked \
+    CHARACTER_RENDERER=wan \
     OPENJUTSU_DIR=/opt/openjutsu \
     COMFY_MODELS_DIR=/opt/character-replace-models \
     RUNPOD_HANDLER_PYTHON=/opt/handler-venv/bin/python

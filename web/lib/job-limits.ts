@@ -1,4 +1,5 @@
 export const MAX_CHARACTER_DIRECTION_LENGTH = 200;
+export const MULTIPLE_MATCHES_ERROR = "Multiple people matched your description at the same time. Select the person from the video thumbnails or narrow the clip. Your credits were returned.";
 export const TARGET_UNCONFIRMED_ERROR = "We could not confirm who to replace. Try a more specific description or a shorter clip. Your credits were returned.";
 export const SELECTION_EXPIRED_ERROR = "No one was chosen within 24 hours, so the job was closed. Your credits were returned.";
 export const LEGACY_REVIEW_STATUSES = ["input_review", "output_review"];

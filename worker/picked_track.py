@@ -56,21 +56,21 @@ def _summary(history, prompt_id, output_node, temp_dir):
         detail = next((message[1].get("exception_message", "") for message in status.get("messages") or []
                        if isinstance(message, list) and len(message) == 2 and message[0] == "execution_error"
                        and isinstance(message[1], dict)), "")
-        raise PickedTrackingFailed(f"SAM 3.1 tracking failed: {str(detail).strip()[:300] or 'unknown error'}")
+        raise PickedTrackingFailed(f"ComfyUI workflow failed: {str(detail).strip()[:300] or 'unknown error'}")
     if not status.get("completed"):
         return None
     files = ((entry.get("outputs") or {}).get(output_node) or {}).get("files") or []
     if len(files) != 1 or not isinstance(files[0], dict):
-        raise PickedTrackingFailed("SAM 3.1 tracking returned no summary.")
+        raise PickedTrackingFailed("ComfyUI returned no workflow summary.")
     name, subfolder = files[0].get("filename"), files[0].get("subfolder", "")
     temp_dir = temp_dir.resolve()
     path = (temp_dir / subfolder / name).resolve() if isinstance(name, str) and isinstance(subfolder, str) else None
     if path is None or not path.is_relative_to(temp_dir) or not path.is_file() or path.stat().st_size > MAX_SUMMARY_BYTES:
-        raise PickedTrackingFailed("SAM 3.1 tracking's summary was not found on this worker.")
+        raise PickedTrackingFailed("The workflow summary was not found on this worker.")
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        raise PickedTrackingFailed("SAM 3.1 tracking's summary is unreadable.") from None
+        raise PickedTrackingFailed("The workflow summary is unreadable.") from None
 
 
 def track_picked_people(video, duration_seconds, targets, temp_dir, interval=2, clock=time.monotonic, sleep=time.sleep):

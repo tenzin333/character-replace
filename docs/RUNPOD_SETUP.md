@@ -5,7 +5,18 @@
 The root Dockerfile starts ComfyUI, the proxy, OpenJutsu, and the Runpod
 handler in one container. It uses the ComfyUI files baked into the Runpod
 base image. The build installs the custom nodes and OpenJutsu. Model
-weights are provisioned separately.
+weights are provisioned separately. The Serverless images default to
+`CHARACTER_RENDERER=wan`. Wan Animate uses per-frame DWPose skeletons from
+the selected SAM tracks, then composites the generated character onto
+the source. Review the result for pose errors, especially around occlusions.
+For H3 rollback, set `CHARACTER_RENDERER=h3` on the worker and restart it.
+Wan errors never trigger an automatic H3 rerender.
+
+Set `WAN_PROFILE` on **both** the loader and the worker before starting them.
+The default `fast` keeps the existing six-step pose workflow. Use `replace`
+to test scene conditioning, face guidance and relighting at 20 steps with FP8.
+Use `bf16` for the same replacement workflow with the larger diffusion model.
+See [Wan handoff and comparison procedure](WAN_HANDOFF.md) before rollout.
 
 1. Provision the model files once on a Runpod network volume in a
    datacenter with compatible GPUs. If the volume is mounted at
@@ -13,12 +24,17 @@ weights are provisioned separately.
    run this from its directory:
 
    ```bash
-   COMFY_MODELS_DIR=/workspace/models python3 runpod_bootstrap.py --download-models-only
+   CHARACTER_RENDERER=wan WAN_PROFILE=replace COMFY_MODELS_DIR=/workspace/models python3 runpod_bootstrap.py --download-models-only
    ```
 
    The same volume is mounted at `/runpod-volume` by Serverless, so the
    image looks in `/runpod-volume/models`. You can also copy existing weights
-   into that directory structure. Leave room for about 51 GB of weights.
+   into that directory structure. Allow 79 GB for fast, 80 GB for replace
+   or 96 GB for bf16 on both the volume and worker disk, plus scratch
+   space for video and masks. All three profiles together need 115 GB
+   for weights on a shared volume.
+   For an existing H3 volume, rebuild the model-loader image and run
+   it with `{"input":{"populate":true}}` to add the six Wan and pose files.
 2. Build the `linux/amd64` image, push a new tag, and select that tag on a
    queue-based endpoint. Attach the network volume. Use the image's
    default start command, set Active workers to 0 and Max workers to 1
@@ -48,7 +64,7 @@ Runpod's "Automatically migrate" keeps almost nothing: the custom nodes, models,
    tail -f /tmp/bootstrap.log
    ```
 
-The script is safe to re-run. It installs the custom nodes and their requirements, pins OpenJutsu at `7fe118b`, applies the public-origin patch and a UI patch that shows HTTP status and body when an API reply is not JSON, builds, downloads the 7 models in parallel with size and SHA-256 checks, restarts ComfyUI (18188), comfy-api-proxy (8189) and OpenJutsu (8080), and confirms the required nodes exist. Pass `--skip-models` to skip downloads.
+The script is safe to re-run. It installs the custom nodes and their requirements, pins OpenJutsu at `7fe118b`, applies the public-origin patch, the UI error-detail patch, and the 8 px minimal mask-margin option, builds, downloads the 7 models in parallel with size and SHA-256 checks, restarts ComfyUI (18188), comfy-api-proxy (8189) and OpenJutsu (8080), and confirms the required nodes exist. Pass `--skip-models` to skip downloads.
 
 Notes:
 - A bare 404 on every port of the Pod means the Pod is not running; the UI then reports "Unexpected end of JSON input".

@@ -419,6 +419,12 @@ test("flagged outputs are released for the render's admin owner only", async t =
 
 test("an unconfirmed target is a failed render eligible for a refund", () => {
   assert.deepEqual(renderOutcome({
+    status: "COMPLETED", output: { failure_code: "target_unconfirmed", reason: "multiple_matches" },
+  }, "expected"), {
+    status: "failed",
+    error: "Multiple people matched your description at the same time. Select the person from the video thumbnails or narrow the clip. Your credits were returned.",
+  });
+  assert.deepEqual(renderOutcome({
     status: "COMPLETED", output: { failure_code: "target_unconfirmed" },
   }, "expected"), {
     status: "failed",

@@ -164,10 +164,35 @@ PROMPT_PATCHES = (
         "    for i, role, _, _ in swap:\n"
         "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n",
         "    for i, role, _, pic in swap:\n"
-        "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n"
+        "        lines.append(\"<Subject %d> follows %s frame by frame in <Video 1>. Match their facing direction, head turns, hand contacts, \"\n"
+        "                     \"gestures, footsteps, pauses, gaze, expressions and mouth shapes at the same moments. Keep back views facing away \"\n"
+        "                     \"and profile views in profile. Use the picture for appearance only.\" % (i, role))\n"
         "        # character-replace prompt patch: hold the look where the person is hard to see.\n"
         "        lines.append(\"<Subject %d> keeps the look of <Picture %d> in every frame, also while partly hidden, lying down, tangled with \"\n"
         "                     \"or held by someone else, and never takes on the look of anyone else in <Video 1>.\" % (i, pic))\n",
+    ),
+)
+
+OPENJUTSU_MARGIN_PATCHES = (
+    (
+        Path("lib/simple.ts"),
+        "export const MARGINS = { tight: 20, normal: 40, loose: 60 } as const;\n",
+        "export const MARGINS = { minimal: 8, tight: 20, normal: 40, loose: 60 } as const;\n",
+    ),
+    (
+        Path("lib/object.ts"),
+        "export const OBJECT_MARGINS = { tight: 10, normal: 20, loose: 40 } as const;\n",
+        "export const OBJECT_MARGINS = { minimal: 8, tight: 10, normal: 20, loose: 40 } as const;\n",
+    ),
+    (
+        Path("lib/object.ts"),
+        "    grow.expand = moving ? 0 : { tight: 0, normal: 2, loose: 4 }[settings.margin];\n",
+        "    grow.expand = moving ? 0 : { minimal: 0, tight: 0, normal: 2, loose: 4 }[settings.margin];\n",
+    ),
+    (
+        Path("components/openjutsu.tsx"),
+        '        <span>Mask margin <small>{margin === checked ? `Showing ${checked}.` : `Showing ${checked}; check again to see ${margin}.`} Tight keeps more background, loose gives a bigger character more room.</small></span>\n',
+        '        <span>Mask margin <small>{margin === checked ? `Showing ${checked}.` : `Showing ${checked}; check again to see ${margin}.`} Minimal keeps the mask closest to the tracked person; loose gives a bigger character more room.</small></span>\n',
     ),
 )
 
@@ -198,7 +223,32 @@ MODELS = (
     ("Kijai/MiniMax-H3-experimental", "loras/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors", "loras", 366647000, "ddfdd94f4c9a0f32bf3649bb8e98ca20db572e4db6bcd9cca546a5b33ea32d11"),
 )
 
+
+def wan_models(profile):
+    if profile not in ("fast", "replace", "bf16"):
+        raise ValueError("WAN_PROFILE must be fast, replace or bf16.")
+    repo = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged"
+    model = ("Kijai/WanVideo_comfy_fp8_scaled", "Wan22Animate/Wan2_2-Animate-14B_fp8_e4m3fn_scaled_KJ.safetensors", "diffusion_models", 18401760586, "2936b31473a967e7a429a6646bba60e7862d0938e178b58b2a140f391dd5b8e6")
+    if profile == "bf16":
+        model = (repo, "split_files/diffusion_models/wan2.2_animate_14B_bf16.safetensors", "diffusion_models", 34549787368, "7d37cb0120488dec2a061135aa3018426925318a60838c3de935c829abc88667")
+    if profile == "fast":
+        lora = ("Kijai/WanVideo_comfy", "Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors", "loras", 738005744, "85c4a61c30e0497aa44b91d93a893b624708461a56fe5485183b28fa07e2dfb3")
+    else:
+        lora = (repo, "split_files/loras/wan2.2_animate_14B_relight_lora_bf16.safetensors", "loras", 1436673432, "5f4b6b9d3bc745a86e7bfd511f3880d90cf59c3bded9584d92c028f583fa74a3")
+    return (
+        model, lora,
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders", 6735906897, "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"),
+        ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan_2.1_vae.safetensors", "vae", 253815318, "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"),
+        ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/clip_vision/clip_vision_h.safetensors", "clip_vision", 1264219396, "64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161"),
+        ("yzd-v/DWPose", "dw-ll_ucoco_384.onnx", "pose", 134399116, "724f4ff2439ed61afb86fb8a1951ec39c6220682803b4a8bd4f598cd913b1843"),
+    )
+
+
+if os.environ.get("CHARACTER_RENDERER") == "wan":
+    MODELS += wan_models(os.environ.get("WAN_PROFILE", "fast"))
+
 REQUIRED_NODES = (
+    "CharacterReplaceComposite",
     "VHS_LoadVideo", "H3AddFitCheck", "SAM3_VideoTrack", "H3TrackCrops", "H3TrackRoles",
     "H3MontagePeople", "H3MontageTracks", "H3MontagePlan", "H3MontagePass",
     "VHS_LoadVideoPath", "SAM3_Detect", "CharacterReplacePickedTrack", "CharacterReplaceSliceTracks",
@@ -279,8 +329,29 @@ def install_nodes():
             run([sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)])
             marker.write_text("ok")
     install_pick_node()
+    if os.environ.get("CHARACTER_RENDERER") == "wan":
+        patch_wan_mask_timing()
     patch_memory_spikes()
     patch_prompts()
+
+
+def patch_wan_mask_timing(comfy=None):
+    """Match Wan get_i2v_mask in the pinned ComfyUI WanAnimateToVideo node."""
+    path = Path(comfy or COMFY) / "comfy_extras/nodes_wan.py"
+    source = path.read_text(encoding="utf-8")
+    original = """                if character_mask.shape[2] > ref_images_num:
+                    mask_refmotion[:, :, ref_images_num:character_mask.shape[2]] = character_mask[:, :, ref_images_num:]"""
+    replacement = """                # Wan encodes frame zero alone, then groups subsequent frames by four.
+                if character_mask.shape[2] > ref_images_num:
+                    if ref_images_num == 0:
+                        mask_refmotion[:, :, :3] = character_mask[:, :, :1]
+                    mask_refmotion[:, :, ref_images_num + 3:character_mask.shape[2] + 3] = character_mask[:, :, ref_images_num:]"""
+    if replacement in source:
+        return
+    if source.count(original) != 1:
+        raise RuntimeError("WanAnimateToVideo changed upstream. Check the Wan mask timing patch.")
+    path.write_text(source.replace(original, replacement), encoding="utf-8")
+    log("aligned Wan character masks with the VAE temporal grid")
 
 
 def install_pick_node(comfy=None):
@@ -323,10 +394,58 @@ def patch_prompts(comfy=None):
         log(f"patched {relative} for pictures that are not a real person")
 
 
+def patch_openjutsu_margins(app=None):
+    """Add the smaller mask margin to the pinned OpenJutsu checkout."""
+    app = Path(app or APP)
+    for relative, original, replacement in OPENJUTSU_MARGIN_PATCHES:
+        path = app / relative
+        source = path.read_text(encoding="utf-8")
+        if replacement in source:
+            continue
+        if source.count(original) != 1:
+            raise RuntimeError(f"{relative} changed upstream; the mask margin patch needs updating")
+        path.write_text(source.replace(original, replacement), encoding="utf-8")
+        log(f"patched {relative} for 8-pixel minimum mask margins")
+
+
+def patch_swap_workflows(workflows):
+    """Restore the source outside H3's edit masks before overlap trimming."""
+    for mode in ("simple", "advanced", "montage"):
+        path = workflows / f"{mode}.api.json"
+        graph = json.loads(path.read_text(encoding="utf-8"))
+        trims = [node["inputs"] for node in graph.values() if node["class_type"] == "MiniMaxH3LoopTrim"]
+        edits = [node["inputs"] for node in graph.values() if node["class_type"] == "MiniMaxH3FantasticVideoEditLatent"]
+        if len(trims) != 1 or len(edits) != (2 if mode == "montage" else 1):
+            raise RuntimeError(f"Unexpected {mode} swap workflow layout")
+        trim = trims[0]
+        if graph[trim["images"][0]]["class_type"] == "CharacterReplaceComposite":
+            continue
+        source = next(edit for edit in edits if graph[edit["images"][0]]["class_type"] == "H3SourceSlice")
+        inputs = {"source": source["images"], "render": trim["images"], "mask": source["mask"]}
+        node_id = max(map(int, graph)) + 1
+        if mode == "montage":
+            # Follow the decoder's lazy switch. An unused second pass can have an empty mask.
+            decoder = graph[trim["images"][0]]
+            switch = graph[decoder["inputs"]["samples"][0]]
+            if switch["class_type"] != "ComfySwitchNode":
+                raise RuntimeError("Unexpected montage pass selection")
+            second = next(edit for edit in edits if edit is not source)
+            graph[str(node_id)] = {"class_type": "ComfySwitchNode", "inputs": {
+                "switch": switch["inputs"]["switch"], "on_true": second["mask"], "on_false": source["mask"],
+            }}
+            inputs["second_mask"] = [str(node_id), 0]
+            node_id += 1
+        graph[str(node_id)] = {"class_type": "CharacterReplaceComposite", "inputs": inputs}
+        trim["images"] = [str(node_id), 0]
+        path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+
+
 def build_app():
     if not (APP / "package.json").exists():
         run(["git", "clone", "https://github.com/D3voz/openjutsu.git", str(APP)])
     run(["git", "checkout", "-q", "-f", OPENJUTSU_REV], cwd=APP)
+    patch_openjutsu_margins(APP)
+    patch_swap_workflows(APP / "workflows")
 
     http_ts = APP / "lib" / "http.ts"
     source = http_ts.read_text(encoding="utf-8")
@@ -602,6 +721,9 @@ def start_services(password, public_origin=None, *, model_config=None, cleanup=N
     _, body = http_get(f"http://127.0.0.1:{COMFY_PORT}/object_info", timeout=60)
     info = json.loads(body)
     missing = [name for name in REQUIRED_NODES if name not in info]
+    if os.environ.get("CHARACTER_RENDERER") == "wan":
+        missing.extend(name for name in ("WanAnimateToVideo", "TrimVideoLatent", "CharacterPoseInputs",
+                                         "CharacterPoseOutput") if name not in info)
     if missing:
         raise RuntimeError(f"ComfyUI is missing nodes: {missing}. Check the startup logs.")
 

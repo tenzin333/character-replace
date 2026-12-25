@@ -11,6 +11,10 @@ class StrategySelectionFailed(Exception):
     """People analysis cannot choose a target without risking a wrong replacement."""
 
 
+class MultipleMatches(StrategySelectionFailed):
+    """A description matched distinct people in the same frame."""
+
+
 @dataclass(frozen=True)
 class RenderStrategy:
     mode: str
@@ -19,20 +23,19 @@ class RenderStrategy:
     labels: tuple[dict, ...] = ()
 
 
-def select_render_strategy(analysis):
+def select_render_strategy(analysis, *, require_tracks=False, resolve_overlap=None):
     """Choose a strategy from the tracking metadata for the requested section."""
     people = _validated_people(analysis)
     meaningful = [person for person in people if _meaningful(person)]
     picked = [person for person in meaningful if person.get("pick") == 1]
-    if any(
-        _overlap(left, right)
-        for index, left in enumerate(picked)
-        for right in picked[index + 1:]
-    ):
-        raise StrategySelectionFailed(
-            "More than one person matched the target at the same time."
-        )
     targets = _extend_target_track_chain(meaningful, picked)
+    checked = targets if resolve_overlap else picked
+    if any(_overlap(left, right) for i, left in enumerate(checked) for right in checked[i + 1:]):
+        if resolve_overlap is None:
+            raise MultipleMatches(
+                "More than one person matched the target at the same time."
+            )
+        targets = resolve_overlap(targets)
     covered = {
         frame
         for person in targets
@@ -49,11 +52,11 @@ def select_render_strategy(analysis):
         raise StrategySelectionFailed(
             "The requested person was detected in an appearance that could not be reliably replaced."
         )
-    if len(meaningful) == len(targets) == 1:
+    if not require_tracks and len(meaningful) == len(targets) == 1:
         return RenderStrategy("simple", "one meaningful person")
-    if len(targets) == 1:
+    if not require_tracks and len(targets) == 1:
         return RenderStrategy("advanced", "one target among multiple people")
-    if len(targets) > 1:
+    if targets:
         labels = tuple(
             {
                 "track": person["track"],
@@ -69,7 +72,7 @@ def select_render_strategy(analysis):
             raise StrategySelectionFailed("OpenJutsu did not provide reusable target tracks.")
         return RenderStrategy(
             "montage",
-            "target continues across separate tracks",
+            "role matched a tracked person" if len(targets) == 1 else "target continues across separate tracks",
             tracks=tracks,
             labels=labels,
         )

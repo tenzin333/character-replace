@@ -128,6 +128,34 @@ class RunpodWorkerTests(unittest.TestCase):
     LEFT = [[0.5, 0.1, 0.16, 0.2, 0.78], [2.0, 0.1, 0.16, 0.2, 0.78]]
     RIGHT = [[4.0, 0.6, 0.16, 0.2, 0.78], [5.5, 0.6, 0.16, 0.2, 0.78]]
 
+    def test_wan_description_conflict_stops_before_generation(self):
+        with TemporaryDirectory() as temp, patch("worker.runpod_worker_handler.render_wan") as render:
+            analysis = self.picked_analysis(temp)
+            analysis["people"][0].update(role=1, pick=1)
+            analysis["people"][-1].update(start=60, on=[[60, 100]])
+            masks = np.zeros((144, 8, 8, 1), np.uint8)
+            masks[:70, 4] = 15
+            masks[60:100, 7] = 240
+            np.savez(Path(temp, analysis["tracks"]), packed_masks=masks)
+            result, submit = self.run_picked(None, temp, analysis, env={"CHARACTER_RENDERER": "wan"})
+            self.assertEqual(result, {"failure_code": "target_unconfirmed", "reason": "multiple_matches"})
+            render.assert_not_called()
+            submit.assert_not_called()
+
+    def test_wan_tracks_a_sole_pick_even_without_a_description(self):
+        with TemporaryDirectory() as temp, patch(
+            "worker.runpod_worker_handler.render_wan", return_value="result.mp4"
+        ) as wan:
+            result, submit = self.run_picked(
+                [self.LEFT], temp, self.picked_analysis(temp),
+                extra={"only_person": True, "role": ""},
+                env={"CHARACTER_RENDERER": "wan", "PICKED_TRACKING": "off"},
+            )
+            self.assertEqual(result["render_mode"], "wan")
+            self.assertEqual(wan.call_args.args[2].labels[0]["track"], 4)
+            self.assertTrue(self.analyze.call_args.args[2]["role"])
+            submit.assert_not_called()
+
     def test_renders_only_the_person_picked_in_the_browser(self):
         with TemporaryDirectory() as temp:
             # The description matched the right person; the user's pick wins.
@@ -472,6 +500,7 @@ class RunpodWorkerTests(unittest.TestCase):
             video.write_bytes(b"video")
             image.write_bytes(b"image")
             for strategy in (
+                {"mode": "simple"},
                 {"mode": "advanced"},
                 {
                     "mode": "montage",
@@ -490,6 +519,8 @@ class RunpodWorkerTests(unittest.TestCase):
                         submit_render(client, root, {**INPUT, "strategy": strategy})
                     fields = client.post.call_args.kwargs["data"]
                     self.assertEqual(fields["mode"], strategy["mode"])
+                    self.assertEqual(fields["motion"], "768")
+                    self.assertEqual(fields["margin"], "minimal")
                     if strategy["mode"] == "montage":
                         self.assertEqual(fields["tracks"], strategy["tracks"])
                         self.assertEqual(json.loads(fields["labels"]), strategy["labels"])

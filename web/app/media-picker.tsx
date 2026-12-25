@@ -13,7 +13,7 @@ function timecode(value: number) {
   return Math.floor(value / 60) + ":" + String(value % 60).padStart(2, "0");
 }
 
-function videoDuration(file: File) {
+export function videoDuration(file: File) {
   return new Promise<number>((resolve, reject) => {
     const source = URL.createObjectURL(file);
     const media = document.createElement("video");

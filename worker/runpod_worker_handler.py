@@ -16,9 +16,10 @@ from .render import (
     input_file, stage_inputs, submit_people_analysis, submit_render, wait_for_people_analysis, wait_for_result,
 )
 from .memory import MemoryLog
+from .wan import description_target, render_wan
 from .picked_track import PickedTrackingFailed, picked_track_strategy, track_picked_people
 from .segments import plan_segments, render_segments
-from .render_strategy import RenderStrategy, StrategySelectionFailed, select_render_strategy
+from .render_strategy import MultipleMatches, RenderStrategy, StrategySelectionFailed, select_render_strategy
 from .target_selection import comfy_temp_directory, parse_targets, picked_render_strategy, tracks_shape
 
 
@@ -97,7 +98,10 @@ def handler(job):
     targets = parse_targets(inputs.get("targets"), duration_seconds)
     # The browser saw the one picked person and no one else, so the analysis would only confirm a simple render.
     # ANALYZE_SOLE_PERSON=1 on the endpoint runs it anyway.
-    sole_person = (
+    renderer = os.environ.get("CHARACTER_RENDERER", "h3")
+    if renderer not in {"wan", "h3"}:
+        raise JobFailed("Unsupported CHARACTER_RENDERER setting.")
+    sole_person = renderer == "h3" and (
         inputs.get("only_person") is True and targets is not None and len(targets) == 1
         and os.environ.get("ANALYZE_SOLE_PERSON") != "1"
     )
@@ -146,6 +150,9 @@ def handler(job):
             except (PickedTrackingFailed, StrategySelectionFailed) as exc:
                 print("Picked tracking fell back to people analysis:", str(exc), flush=True)
         if decision is None:
+            if targets and not render_inputs["role"]:
+                # The analysis endpoint needs a role even when boxes decide the match.
+                render_inputs["role"] = "the main person"
             analysis_id = submit_people_analysis(client, root, render_inputs)
             print("Submitted people analysis with provider ID:", analysis_id)
             analysis = wait_for_people_analysis(client, analysis_id, 3)
@@ -153,10 +160,14 @@ def handler(job):
             try:
                 if targets:
                     decision = picked_render_strategy(analysis, targets, comfy_temp_directory())
+                elif renderer == "wan":
+                    decision = description_target(analysis, comfy_temp_directory())
                 else:
                     decision = select_render_strategy(analysis)
             except StrategySelectionFailed as exc:
                 print("Render skipped:", public_id, "-", str(exc))
+                if isinstance(exc, MultipleMatches):
+                    return {"failure_code": "target_unconfirmed", "reason": "multiple_matches"}
                 return {"failure_code": "target_unconfirmed"}
         render_inputs["strategy"] = {
             "mode": decision.mode,
@@ -166,9 +177,11 @@ def handler(job):
         print("Selected render mode:", decision.mode, "-", decision.reason)
         # Skip long absences and reset H3's context when a single pick emerges from close contact.
         pieces = None
-        if decision.mode == "montage" and os.environ.get("COMFYUI_URL") and os.environ.get("SPLIT_RENDERS") != "off":
+        if renderer == "h3" and decision.mode == "montage" and os.environ.get("COMFYUI_URL") and os.environ.get("SPLIT_RENDERS") != "off":
             pieces = plan_segments(decision.labels, duration_seconds, fresh_starts)
-        if pieces:
+        if renderer == "wan":
+            result = render_wan(root, render_inputs, decision, comfy_temp_directory())
+        elif pieces:
             print("Rendering independent stretches:",
                   ", ".join(f"{start}-{end} s" for start, end in pieces), flush=True)
             result = render_segments(client, root, public_id, render_inputs, render_inputs["strategy"], pieces,
@@ -187,7 +200,7 @@ def handler(job):
     return {
         "result_path": result_key,
         "moderation": verdict,
-        "render_mode": decision.mode,
+        "render_mode": "wan" if renderer == "wan" else decision.mode,
         "strategy_reason": decision.reason,
     }
 

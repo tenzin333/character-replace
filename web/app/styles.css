@@ -303,6 +303,11 @@ textarea { resize: vertical; min-height: 4.5rem; }
 .history-details p { margin-top: .15rem; color: var(--muted); font-size: .7rem; }
 .history-actions { display: flex; gap: .35rem; }
 .reference-button { font-family: ui-monospace, Consolas, monospace; }
+.history-details > div { min-width: 0; }
+.history-details p.history-description { max-width: 36rem; overflow: hidden; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
+.history-description span { color: var(--muted); }
+.reuse-link { gap: .45rem; min-height: 2.35rem; padding: .42rem .75rem; color: #d9d9df; background: var(--surface-2); border: 1px solid var(--line); font-size: .8125rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.reuse-link:hover { color: #fff; background: var(--surface-3); border-color: var(--line-strong); }
 .history-empty { min-height: 20rem; display: grid; place-content: center; justify-items: center; gap: .65rem; color: var(--muted); text-align: center; }
 .history-empty h2 { color: var(--ink); }
 .button-link { display: inline-flex; align-items: center; min-height: 2.4rem; padding: .45rem .8rem; border-radius: 7px; }
