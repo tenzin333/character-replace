@@ -2,7 +2,7 @@
 
 import { createClient, type Session } from "@supabase/supabase-js";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { POLICY_VERSION } from "../lib/policy";
 import { containsProfanity, PROFANITY_WARNING } from "../lib/profanity";
 import { containsNsfwPromptTerms, NSFW_PROMPT_WARNING } from "../lib/nsfw-prompt";
@@ -200,7 +200,7 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
         {!authMode && (error || connectionError) && <div className="error notice connection-notice" role="alert"><span>{error || connectionError}</span>{connectionError && token && <button className="text-button" disabled={Boolean(busy)} onClick={() => void perform("Reconnecting...", async () => { await refresh(); setConnectionError(""); })}>Retry</button>}</div>}
         {message && <p className="notice success-notice" role="status">{message}</p>}
         {showReview && dashboard?.admin && token ? <><AppealQueue token={token} /><ReviewConsole token={token} onToast={setToast} /></> : initialView === "pricing" ? <PricingSection authenticated={Boolean(token)} balance={dashboard?.credits || 0} packCredits={dashboard?.packCredits || null} busy={busy} onAuth={() => openAuth("sign-up")} onBuy={() => void perform("Opening checkout...", async () => { const result = await api<{ url: string }>(token!, "checkout", {}); window.location.assign(result.url); })} /> : initialView === "history" ? <HistoryPage dashboard={dashboard} token={token} busy={busy} onAuth={() => openAuth("sign-in")} onPerform={perform} onRefresh={refresh} onToast={setToast} /> : <>
-          {dashboard && !dashboard.accepted ? <TermsGate token={token!} busy={busy} refresh={refresh} perform={perform} /> : <section className="creation-layout" aria-label="Video creation workspace">
+          {dashboard && !dashboard.accepted ? <TermsGate token={token!} busy={busy} refresh={refresh} perform={perform} /> : <><div className="studio-hero"><span className="hero-pill"><i aria-hidden="true" />Character swap</span><h2 className="hero-title">Who will star <span>in this scene?</span></h2></div><section className="creation-layout" aria-label="Video creation workspace">
             <div className="creation-column"><div className="section-title"><div><span className="step">01</span><h2>Source motion</h2></div><p>Upload a source video with audio. Select its output length below the preview.</p></div>
               <form onSubmit={submit} aria-busy={Boolean(busy)}><div className="media-grid"><MediaPicker kind="video" file={video} disabled={Boolean(busy)} sourceDuration={sourceDurationSeconds || undefined} part={{ start: startSeconds, duration: durationSeconds }} onPartChange={part => { setStartSeconds(part.start); setDurationSeconds(part.duration); }} onChange={(file, duration) => { setVideo(file); setDirection(""); setAcknowledgedPrompt(""); setSourceDurationSeconds(duration || null); setStartSeconds(0); if (duration) setDurationSeconds(Math.max(MIN_VIDEO_DURATION_SECONDS, Math.min(Math.floor(duration), MAX_OUTPUT_DURATION_SECONDS))); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /><MediaPicker kind="image" file={image} disabled={Boolean(busy)} onChange={file => { setImage(file); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /></div>
                 <div className="settings-row"><div className="setting-copy"><span className="step">02</span><div><h2>Output quality</h2><p>{durationSeconds} second clip</p></div></div><div className="output-settings"><fieldset className="resolution-options" disabled={Boolean(busy)}><legend className="sr-only">Output resolution</legend>{VIDEO_RESOLUTIONS.map(value => <label key={value} className={resolution === value ? "selected-option" : ""}><input type="radio" name="resolution" value={value} checked={resolution === value} onChange={() => setResolution(value)} /><span>{value}</span></label>)}</fieldset></div></div>
@@ -215,8 +215,8 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
                 <label className="check consent"><input name="consent" type="checkbox" required={Boolean(token)} checked={consent} onChange={event => setConsent(event.currentTarget.checked)} disabled={Boolean(busy)} /><span>I have rights to these files and permission to use every identifiable person's likeness for this edit.</span></label>
                 <div className="submit-bar"><div><span className="credit-cost"><Icon name="credit" size={15} /> Uses {creditCost} {creditCost === 1 ? "credit" : "credits"}</span><small>{submitHint}</small></div>{token ? <button className="primary generate-button" disabled={Boolean(busy || blocked || !video || !image || (!direction.trim() && !targets) || warningPending || !consent)}><Icon name="sparkle" size={17} /> {busy || "Generate video"}</button> : <button type="button" className="primary generate-button" onClick={() => openAuth("sign-in")}><Icon name="sparkle" size={17} /> Sign in to generate</button>}</div>
               </form></div>
-            <OutputStage token={token} job={activeJob} source={video} busy={busy} perform={perform} />
-          </section>}
+            <OutputStage token={token} job={activeJob} source={video} busy={busy} perform={perform} queue={token ? <RenderQueue jobs={dashboard?.jobs || []} activeId={activeJob?.id} onSelect={setActiveJobId} /> : null} />
+          </section></>}
           <RecentCreations jobs={dashboard?.jobs || []} token={token} />
         </>}
         <footer className="workspace-footer"><span><Icon name="shield" size={14} /> Private by default</span><span>New identity. Same performance.</span></footer>
@@ -284,7 +284,7 @@ function TermsGate({ token, busy, refresh, perform }: { token: string; busy: str
   return <section className="terms-gate panel"><span className="eyebrow">ONE-TIME SETUP</span><h2>Confirm responsible use</h2><p>Your uploads stay private. Before creating, accept the beta terms and likeness rules.</p><form onSubmit={event => { event.preventDefault(); void perform("Saving...", async () => { await api(token, "accept-terms", { version: POLICY_VERSION, accept: true }); await refresh(); }); }}><label className="check"><input type="checkbox" required /><span>I accept the <Link href="/terms">beta terms and acceptable use rules</Link>.</span></label><button className="primary" disabled={Boolean(busy)}>{busy || "Accept and continue"}</button></form></section>;
 }
 
-function OutputStage({ token, job, source, busy, perform }: { token?: string; job?: Job; source: File | null; busy: string; perform: (label: string, task: () => Promise<void>) => Promise<void> }) {
+function OutputStage({ token, job, source, busy, perform, queue }: { token?: string; job?: Job; source: File | null; busy: string; perform: (label: string, task: () => Promise<void>) => Promise<void>; queue?: ReactNode }) {
   const [sourceUrl, setSourceUrl] = useState(""); const sourceVideo = useRef<HTMLVideoElement>(null); const outputVideo = useRef<HTMLVideoElement>(null);
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -303,7 +303,34 @@ function OutputStage({ token, job, source, busy, perform }: { token?: string; jo
     {available && generatedIn && <div className="render-timing"><Icon name="check" size={14} /><span>Generated in {generatedIn}</span></div>}
     <div className="output-actions"><button disabled={!available || Boolean(busy)} onClick={() => available && void perform("Preparing download...", async () => { const result = await api<{ url: string }>(token!, "download", { id: job!.id }); window.location.assign(result.url); })}><Icon name="download" size={15} /> Download</button><button disabled={!available || !sourceUrl} onClick={() => void syncPlay()}><Icon name="compare" size={15} /> Sync compare</button></div>
     {available && sourceUrl && <div className="comparison-strip"><div><span>Source</span><video ref={sourceVideo} src={sourceUrl} muted playsInline controls preload="metadata" /></div><div><span>Output</span><small>Sync compare plays both from the start.</small></div></div>}
+    {queue}
   </aside>;
+}
+
+const ACTIVE_STATUSES = ["submitting", "pending", "in_progress"];
+
+function RenderQueue({ jobs, activeId, onSelect }: { jobs: Job[]; activeId?: string; onSelect: (id: string) => void }) {
+  const running = jobs.filter(job => ACTIVE_STATUSES.includes(job.status));
+  const finished = jobs.filter(job => !ACTIVE_STATUSES.includes(job.status)).slice(0, Math.max(0, 3 - running.length));
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    if (!running.length) return;
+    const timer = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running.length]);
+  const detail = (job: Job) => job.status === "in_progress" ? `Generating · ${elapsed(job.started_at || job.created_at, now)}`
+    : ["pending", "submitting"].includes(job.status) ? `${job.queue_position ? `#${job.queue_position} in queue · ` : ""}waiting ${elapsed(job.created_at, now)}`
+    : `${statusLabels[job.status] || job.status} · ${new Date(job.completed_at || job.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+  return <section className="render-queue" aria-label="Render queue">
+    <div className="render-queue-head"><h3>Render queue</h3><span>{running.length ? `${running.length} running` : "Idle"}</span></div>
+    {!running.length && !finished.length ? <p className="render-queue-empty">Nothing rendering yet.</p> : <ul>
+      {[...running, ...finished].map(job => <li key={job.id}><button type="button" className={job.id === activeId ? "is-current" : ""} onClick={() => onSelect(job.id)} aria-current={job.id === activeId ? "true" : undefined}>
+        <span className={`status-dot ${job.status}`} aria-hidden="true" />
+        <span className="render-queue-copy"><strong>{job.resolution} · {job.duration_seconds}s swap</strong><small>{detail(job)}</small></span>
+        {ACTIVE_STATUSES.includes(job.status) && <span className="progress-track" aria-hidden="true"><span /></span>}
+      </button></li>)}
+    </ul>}
+  </section>;
 }
 
 function RecentCreations({ jobs, token }: { jobs: Job[]; token?: string }) {
