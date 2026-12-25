@@ -47,8 +47,10 @@ export async function dashboard(request: Request) {
        COALESCE((to_jsonb(character_jobs)->>'duration_seconds')::int, 6) AS duration_seconds,
        COALESCE((to_jsonb(character_jobs)->>'credit_cost')::int, 1) AS credit_cost,
        COALESCE((to_jsonb(character_jobs)->>'start_seconds')::int, 0) AS start_seconds,
-       CASE WHEN role = $6 AND target_hints IS NOT NULL THEN '' ELSE role END AS role,
-       COALESCE(jsonb_array_length(target_hints), 0) AS people_count,
+       CASE WHEN jsonb_typeof(to_jsonb(character_jobs)->'target_hints') = 'array'
+         THEN jsonb_array_length(to_jsonb(character_jobs)->'target_hints') ELSE 0 END AS people_count,
+       CASE WHEN to_jsonb(character_jobs)->>'role' = $6::text AND jsonb_typeof(to_jsonb(character_jobs)->'target_hints') = 'array'
+         THEN '' ELSE COALESCE(to_jsonb(character_jobs)->>'role', '') END AS role,
        created_at, started_at, completed_at, revoked_at, media_deleted_at,
        CASE WHEN status IN ('submitting', 'pending') THEN 1 + (
          SELECT count(*) FROM character_jobs queued
@@ -211,7 +213,8 @@ export async function reuseJob(request: Request) {
   const user = await account(request, { terms: true });
   const { id } = await body(request);
   const { rows: [row] } = await database().query(
-    `SELECT role, video_path, image_path, media_deleted_at, target_hints,
+    `SELECT COALESCE(to_jsonb(character_jobs)->>'role', '') AS role, video_path, image_path, media_deleted_at,
+       to_jsonb(character_jobs)->'target_hints' AS target_hints,
        COALESCE(to_jsonb(character_jobs)->>'resolution', '480p') AS resolution,
        COALESCE((to_jsonb(character_jobs)->>'duration_seconds')::int, 6) AS duration_seconds,
        COALESCE((to_jsonb(character_jobs)->>'start_seconds')::int, 0) AS start_seconds
