@@ -19,6 +19,8 @@ const shapes = {
   chevron: <path d="m9 7 5 5-5 5"/>, play: <path d="m8 5 11 7-11 7V5Z"/>,
   compare: <><path d="M8 7h12m-3-3 3 3-3 3M16 17H4m3 3-3-3 3-3"/></>,
   warning: <><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v4m0 3v.01"/></>,
+  trash: <><path d="M4 7h16"/><path d="M10 11v6m4-6v6"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M9 7V4h6v3"/></>,
+  redo: <><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v5h-5"/></>,
   arrow: <path d="M5 12h14m-5-5 5 5-5 5"/>,
 } satisfies Record<string, ReactNode>;
 

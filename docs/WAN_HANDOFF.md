@@ -64,6 +64,7 @@ The replacement profiles use one face stream. Frames with multiple selected trac
 - Restyled to match `video/referencedesign.mp4`: ember gradient, film grain, glass panels, light pill buttons, Outfit + Figtree fonts (`web/app/layout.tsx`).
 - `web/app/styles.css`: colour remap plus an "Ember theme" block. `web/app/landing.css`: same palette, same class names.
 - `web/app/studio.tsx`: hero heading, plus `RenderQueue` under the output preview. It reuses the 7 s dashboard poll (no new API), lists running/queued jobs then recent finished ones (3 max when idle), and clicking one shows it in the preview.
+- Recent creation cards no longer link to History: a click shows the job in the preview. Each card has Use again / Download / Delete (shown on hover, always on touch). "Reuse settings" is renamed "Use again" (also in History and the preview); the loader is now `reuseJob(id)` in `studio.tsx`, still fed by `/studio?reuse=<id>`.
 - Verified: `npm test` 40 pass, `npm run check` clean, headless screenshots of landing, studio, pricing. Not verified: the signed-in queue/history with real jobs.
 
 ### 2026-12-25 Draw-a-box picker (web only, not deployed)

@@ -116,6 +116,12 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
     if (!id) return;
     reuseLoaded.current = true;
     window.history.replaceState(null, "", "/studio");
+    reuseJob(id);
+  }, [token, initialView]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Refills the form with an earlier generation's video, image and settings. */
+  function reuseJob(id: string) {
+    if (!token) return;
     void perform("Loading previous settings...", async () => {
       const template = await api<Template>(token, "reuse", { id });
       let files: { video: File; image: File; duration: number } | null = null;
@@ -141,8 +147,20 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
       setToast(files
         ? { text: "Previous settings loaded. Check them, confirm consent and generate.", tone: "success" }
         : { text: "Settings loaded, but the earlier files are gone. Add the video and image again.", tone: "warning" });
+      document.querySelector(".creation-layout")?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
-  }, [token, initialView]); // eslint-disable-line react-hooks/exhaustive-deps
+  }
+  function downloadJob(id: string) {
+    void perform("Preparing download...", async () => { const result = await api<{ url: string }>(token!, "download", { id }); window.location.assign(result.url); });
+  }
+  function deleteJob(id: string) {
+    setToast({ text: "Permanently delete this creation and its files?", tone: "warning", actionLabel: "Delete", onAction: () => void perform("Deleting creation...", async () => {
+      await api(token!, "delete-media", { id });
+      if (activeJobId === id) setActiveJobId("");
+      await refresh();
+      setToast({ text: "Creation deleted.", tone: "success" });
+    }) });
+  }
 
   const activeJob = useMemo(() => {
     const jobs = dashboard?.jobs || [];
@@ -215,9 +233,9 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
                 <label className="check consent"><input name="consent" type="checkbox" required={Boolean(token)} checked={consent} onChange={event => setConsent(event.currentTarget.checked)} disabled={Boolean(busy)} /><span>I have rights to these files and permission to use every identifiable person's likeness for this edit.</span></label>
                 <div className="submit-bar"><div><span className="credit-cost"><Icon name="credit" size={15} /> Uses {creditCost} {creditCost === 1 ? "credit" : "credits"}</span><small>{submitHint}</small></div>{token ? <button className="primary generate-button" disabled={Boolean(busy || blocked || !video || !image || (!direction.trim() && !targets) || warningPending || !consent)}><Icon name="sparkle" size={17} /> {busy || "Generate video"}</button> : <button type="button" className="primary generate-button" onClick={() => openAuth("sign-in")}><Icon name="sparkle" size={17} /> Sign in to generate</button>}</div>
               </form></div>
-            <OutputStage token={token} job={activeJob} source={video} busy={busy} perform={perform} queue={token ? <RenderQueue jobs={dashboard?.jobs || []} activeId={activeJob?.id} onSelect={setActiveJobId} /> : null} />
+            <OutputStage token={token} job={activeJob} source={video} busy={busy} perform={perform} onUseAgain={reuseJob} queue={token ? <RenderQueue jobs={dashboard?.jobs || []} activeId={activeJob?.id} onSelect={setActiveJobId} /> : null} />
           </section></>}
-          <RecentCreations jobs={dashboard?.jobs || []} token={token} />
+          <RecentCreations jobs={dashboard?.jobs || []} token={token} activeId={activeJob?.id} busy={busy} actions={{ useAgain: reuseJob, download: downloadJob, remove: deleteJob }} onSelect={id => { setActiveJobId(id); document.getElementById("output-preview")?.scrollIntoView({ behavior: "smooth", block: "start" }); }} />
         </>}
         <footer className="workspace-footer"><span><Icon name="shield" size={14} /> Private by default</span><span>New identity. Same performance.</span></footer>
       </main>
@@ -284,7 +302,7 @@ function TermsGate({ token, busy, refresh, perform }: { token: string; busy: str
   return <section className="terms-gate panel"><span className="eyebrow">ONE-TIME SETUP</span><h2>Confirm responsible use</h2><p>Your uploads stay private. Before creating, accept the beta terms and likeness rules.</p><form onSubmit={event => { event.preventDefault(); void perform("Saving...", async () => { await api(token, "accept-terms", { version: POLICY_VERSION, accept: true }); await refresh(); }); }}><label className="check"><input type="checkbox" required /><span>I accept the <Link href="/terms">beta terms and acceptable use rules</Link>.</span></label><button className="primary" disabled={Boolean(busy)}>{busy || "Accept and continue"}</button></form></section>;
 }
 
-function OutputStage({ token, job, source, busy, perform, queue }: { token?: string; job?: Job; source: File | null; busy: string; perform: (label: string, task: () => Promise<void>) => Promise<void>; queue?: ReactNode }) {
+function OutputStage({ token, job, source, busy, perform, onUseAgain, queue }: { token?: string; job?: Job; source: File | null; busy: string; perform: (label: string, task: () => Promise<void>) => Promise<void>; onUseAgain: (id: string) => void; queue?: ReactNode }) {
   const [sourceUrl, setSourceUrl] = useState(""); const sourceVideo = useRef<HTMLVideoElement>(null); const outputVideo = useRef<HTMLVideoElement>(null);
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -298,10 +316,10 @@ function OutputStage({ token, job, source, busy, perform, queue }: { token?: str
   const waitingFor = job && ["submitting", "pending"].includes(job.status) ? elapsed(job.created_at, now) : null;
   const generatingFor = job?.status === "in_progress" ? elapsed(job.started_at || job.created_at, now) : null;
   const syncPlay = async () => { if (!sourceVideo.current || !outputVideo.current) return; sourceVideo.current.currentTime = outputVideo.current.currentTime = 0; await Promise.allSettled([sourceVideo.current.play(), outputVideo.current.play()]); };
-  return <aside className="output-column"><div className="section-title output-title"><div><span className="step">03</span><h2>Output preview</h2></div>{job && <span className={`status-pill ${job.status}`}>{statusLabels[job.status] || job.status}</span>}</div>
+  return <aside className="output-column" id="output-preview"><div className="section-title output-title"><div><span className="step">03</span><h2>Output preview</h2></div>{job && <span className={`status-pill ${job.status}`}>{statusLabels[job.status] || job.status}</span>}</div>
     <div className={`output-stage${available ? " has-output" : ""}`}>{available ? <ResultPlayer token={token!} jobId={job!.id} videoRef={outputVideo} /> : processing ? <div className="processing-state"><span className="processing-orbit"><Icon name="sparkle" size={22} /></span><strong>{job.status === "submitting" ? "Adding your job to the queue" : job.status === "pending" ? "Waiting for an available worker" : "Your video is generating"}</strong><p>{job.status === "pending" ? `${job.queue_position ? `Queue position ${job.queue_position} · ` : ""}Waiting ${waitingFor}` : job.status === "in_progress" ? `Generation time ${generatingFor}` : `Queue request pending · ${waitingFor}`}</p><small>Queue position is based on active Riborn jobs and may change as workers become available.</small><div className="progress-track"><span /></div></div> : job?.status === "output_review" && job.moderation_reason ? <div className="empty-output failed-output"><Icon name="shield" size={25} /><strong>Video held for moderation</strong><p>{moderationMessage(job.moderation_reason)}</p><Link href="/history">View appeal options in History</Link></div> : job?.status === "failed" ? <div className="empty-output failed-output"><Icon name="warning" size={25} /><strong>Generation failed</strong><p>{job.submission_rejected ? "The render service could not start this request. Your credit was returned." : job.appeal_decision === "denied" ? "Appeal denied. Reserved credits were returned." : job.target_error || "Try again with the same or different media."}</p></div> : <div className="empty-output"><span className="play-mark"><Icon name="play" size={22} /></span><strong>Your creation appears here</strong><p>Add a source video and reference image, then generate.</p></div>}</div>
     {available && generatedIn && <div className="render-timing"><Icon name="check" size={14} /><span>Generated in {generatedIn}</span></div>}
-    <div className="output-actions"><button disabled={!available || Boolean(busy)} onClick={() => available && void perform("Preparing download...", async () => { const result = await api<{ url: string }>(token!, "download", { id: job!.id }); window.location.assign(result.url); })}><Icon name="download" size={15} /> Download</button><button disabled={!available || !sourceUrl} onClick={() => void syncPlay()}><Icon name="compare" size={15} /> Sync compare</button></div>
+    <div className="output-actions"><button disabled={!available || Boolean(busy)} onClick={() => available && void perform("Preparing download...", async () => { const result = await api<{ url: string }>(token!, "download", { id: job!.id }); window.location.assign(result.url); })}><Icon name="download" size={15} /> Download</button><button disabled={!available || !sourceUrl} onClick={() => void syncPlay()}><Icon name="compare" size={15} /> Sync compare</button>{job && !job.media_deleted_at && !ACTIVE_STATUSES.includes(job.status) && <button disabled={Boolean(busy)} onClick={() => onUseAgain(job.id)} title="Load this video, image and settings into the form"><Icon name="redo" size={15} /> Use again</button>}</div>
     {available && sourceUrl && <div className="comparison-strip"><div><span>Source</span><video ref={sourceVideo} src={sourceUrl} muted playsInline controls preload="metadata" /></div><div><span>Output</span><small>Sync compare plays both from the start.</small></div></div>}
     {queue}
   </aside>;
@@ -333,13 +351,14 @@ function RenderQueue({ jobs, activeId, onSelect }: { jobs: Job[]; activeId?: str
   </section>;
 }
 
-function RecentCreations({ jobs, token }: { jobs: Job[]; token?: string }) {
+type CardActions = { useAgain: (id: string) => void; download: (id: string) => void; remove: (id: string) => void };
+function RecentCreations({ jobs, token, activeId, busy, actions, onSelect }: { jobs: Job[]; token?: string; activeId?: string; busy: string; actions: CardActions; onSelect: (id: string) => void }) {
   const recent = jobs.slice(0, 6);
-  return <section className="recent-section"><div className="recent-heading"><div><span className="eyebrow">LIBRARY</span><h2>Recent creations</h2></div><Link href="/history">View all <Icon name="arrow" size={15} /></Link></div>{!recent.length ? <div className="recent-empty"><Icon name="video" size={20} /><span>{token ? "Your latest generations will appear here." : "Sign in to see your creations."}</span></div> : <div className="creation-gallery">{recent.map(job => <CreationCard key={job.id} job={job} token={token} />)}</div>}</section>;
+  return <section className="recent-section"><div className="recent-heading"><div><span className="eyebrow">LIBRARY</span><h2>Recent creations</h2></div><Link href="/history">View all <Icon name="arrow" size={15} /></Link></div>{!recent.length ? <div className="recent-empty"><Icon name="video" size={20} /><span>{token ? "Your latest generations will appear here." : "Sign in to see your creations."}</span></div> : <div className="creation-gallery">{recent.map(job => <CreationCard key={job.id} job={job} token={token} current={job.id === activeId} busy={busy} actions={actions} onSelect={onSelect} />)}</div>}</section>;
 }
-function CreationCard({ job, token }: { job: Job; token?: string }) {
+function CreationCard({ job, token, current, busy, actions, onSelect }: { job: Job; token?: string; current: boolean; busy: string; actions: CardActions; onSelect: (id: string) => void }) {
   const playable = Boolean(job.status === "completed" && !job.revoked_at && !job.media_deleted_at && token);
-  return <article className="creation-card"><Link className="creation-thumb" href="/history" aria-label={`Open creation history from ${new Date(job.created_at).toLocaleDateString()}`}>{playable ? <ResultPlayer token={token!} jobId={job.id} compact /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={19} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span>{["pending", "submitting", "in_progress"].includes(job.status) && <div className="progress-track"><span /></div>}</div>}</Link><div className="creation-meta"><div><strong>{job.resolution} character swap</strong><small>{new Date(job.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</small></div><span className={`status-dot ${job.status}`} title={statusLabels[job.status]} /></div></article>;
+  return <article className={`creation-card${current ? " is-current" : ""}`}><button type="button" className="creation-thumb" onClick={() => onSelect(job.id)} aria-pressed={current} aria-label={`Show the ${job.resolution} creation from ${new Date(job.created_at).toLocaleDateString()} in the preview`}>{playable ? <ResultPlayer token={token!} jobId={job.id} compact /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={19} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span>{["pending", "submitting", "in_progress"].includes(job.status) && <div className="progress-track"><span /></div>}</div>}</button><div className="creation-meta"><div><strong>{job.resolution} character swap</strong><small>{new Date(job.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</small></div><span className={`status-dot ${job.status}`} title={statusLabels[job.status]} /></div>{token && <div className="creation-actions">{!job.media_deleted_at && !ACTIVE_STATUSES.includes(job.status) && <button type="button" disabled={Boolean(busy)} onClick={() => actions.useAgain(job.id)} title="Load this video, image and settings into the form"><Icon name="redo" size={14} /> Use again</button>}{playable && <button type="button" className="icon-only" disabled={Boolean(busy)} onClick={() => actions.download(job.id)} aria-label="Download" title="Download"><Icon name="download" size={14} /></button>}{canDeleteVideo(job) && <button type="button" className="icon-only danger-button" disabled={Boolean(busy)} onClick={() => actions.remove(job.id)} aria-label="Delete" title="Delete"><Icon name="trash" size={14} /></button>}</div>}</article>;
 }
 
 function HistoryPage({ dashboard, token, busy, onAuth, onPerform, onRefresh, onToast }: { dashboard: Dashboard | null; token?: string; busy: string; onAuth: () => void; onPerform: (label: string, task: () => Promise<void>) => Promise<void>; onRefresh: () => Promise<void>; onToast: (toast: Toast) => void }) {
@@ -396,7 +415,7 @@ function HistoryPage({ dashboard, token, busy, onAuth, onPerform, onRefresh, onT
           <input className="history-checkbox" type="checkbox" aria-label={`Select ${job.resolution} creation from ${new Date(job.created_at).toLocaleString()}`} checked={selected.has(job.id)} disabled={!canSelect || Boolean(busy)} onChange={() => toggle(job.id)} />
           <div className="history-preview">{job.status === "completed" && !job.revoked_at && !job.media_deleted_at ? <ResultPlayer token={token} jobId={job.id} /> : <div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={20} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span></div>}</div>
           <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span><h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString()} · {job.duration_seconds} seconds{job.start_seconds ? ` from ${Math.floor(job.start_seconds / 60)}:${String(job.start_seconds % 60).padStart(2, "0")}` : ""}</p>{(job.role || job.people_count > 0) && <p className="history-description" title={job.role}>{job.people_count > 0 && <span>{job.people_count} {job.people_count === 1 ? "person" : "people"} picked{job.role ? " · " : ""}</span>}{job.role}</p>}{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
-          <div className="history-actions">{!job.media_deleted_at && <Link className="button-link reuse-link" href={`/studio?reuse=${job.id}`} title="Start a new generation with these same files and settings"><Icon name="sparkle" size={15} /> Reuse settings</Link>}{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
+          <div className="history-actions">{!job.media_deleted_at && <Link className="button-link reuse-link" href={`/studio?reuse=${job.id}`} title="Load this video, image and settings into the form"><Icon name="redo" size={15} /> Use again</Link>}{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
         </article>;
       })}</div>
     </>}
