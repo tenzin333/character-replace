@@ -4,6 +4,7 @@ import {
   MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
+import { paymentsEnabled } from "./payment-settings";
 import { parseCandidates, providerRef } from "./runpod";
 import { parseTargets } from "./people-groups";
 import { containsProfanity, PROFANITY_WARNING } from "./profanity";
@@ -67,10 +68,8 @@ export async function dashboard(request: Request) {
   const credits = settled
     ? (await database().query("SELECT credits FROM beta_accounts WHERE id = $1", [user.id])).rows[0].credits
     : user.credits;
-  const pack = Number(process.env.STRIPE_PACK_CREDITS);
   return json({ credits, accepted: user.terms_version === POLICY_VERSION, admin: user.is_admin, jobs,
-    packCredits: process.env.STRIPE_SECRET_KEY && process.env.STRIPE_WEBHOOK_SECRET && process.env.STRIPE_PRICE_ID
-      && Number.isInteger(pack) && pack >= 1 && pack <= 10000 ? pack : null,
+    payments: paymentsEnabled(),
   });
 }
 

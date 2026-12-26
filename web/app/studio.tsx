@@ -19,6 +19,7 @@ import { Icon } from "./icons";
 import { showFirstFrame } from "../lib/first-frame";
 import { MediaPicker, videoDuration } from "./media-picker";
 import type { TargetHint } from "../lib/people-groups";
+import { CREDIT_PACKS, type PackId } from "../lib/credit-packs";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -27,7 +28,7 @@ const bucket = process.env.NEXT_PUBLIC_SUPABASE_MEDIA_BUCKET || "character-media
 const statusLabels: Record<string, string> = { input_review: "Review paused", pending: "Queued", submitting: "Adding to queue", in_progress: "Generating", output_review: "Review paused", completed: "Ready", failed: "Failed" };
 
 type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; start_seconds: number; role: string; people_count: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null; is_public: boolean };
-type Dashboard = { credits: number; accepted: boolean; admin: boolean; packCredits: number | null; jobs: Job[] };
+type Dashboard = { credits: number; accepted: boolean; admin: boolean; payments: boolean; jobs: Job[] };
 type Upload = { path: string; token: string };
 /** A past job's inputs, from the reuse endpoint. */
 type Template = { role: string; look: string; resolution: VideoResolution; durationSeconds: number; startSeconds: number; targets: TargetHint[][] | null; askSeconds: number[]; media: { video: string; image: string; videoName: string; imageName: string } | null };
@@ -113,6 +114,16 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
     void poll(); const timer = window.setInterval(() => void poll(), 7000);
     return () => { stopped = true; window.clearInterval(timer); };
   }, [token]);
+
+  // Back from Stripe. The webhook adds the credits, usually within seconds, and the poll above shows them.
+  useEffect(() => {
+    const checkout = new URLSearchParams(window.location.search).get("checkout");
+    if (!checkout) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    setToast(checkout === "success"
+      ? { text: "Payment received. Your credits will show here shortly.", tone: "success" }
+      : { text: "Checkout canceled. You were not charged.", tone: "warning" });
+  }, []);
 
   // /studio?reuse=<id> refills the form from that earlier generation.
   useEffect(() => {
@@ -223,11 +234,11 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
             <span className="brand-mark"><Icon name="brand" size={17} /></span>
             <strong>Riborn</strong>
           </Link>
-          <span className="eyebrow">RIBORN STUDIO</span><h1>{showReview ? "Moderation" : initialView === "history" ? "Creation history" : initialView === "pricing" ? "Pricing" : "Character swap"}</h1></div><div className="actions">{loading && <Skeleton width="7rem" height="2.25rem" className="skeleton-pill" />}{dashboard && <div className="balance" title="Available generation credits"><Icon name="credit" size={16} /><strong>{dashboard.credits}</strong><span>credits</span></div>}{token && !!dashboard?.packCredits && dashboard.accepted && <button disabled={Boolean(busy)} onClick={() => void perform("Opening checkout...", async () => { const result = await api<{ url: string }>(token, "checkout", {}); window.location.assign(result.url); })}>Buy credits</button>}{token ? <button className="account-button" disabled={Boolean(busy)} onClick={() => void perform("Signing out...", async () => { const { error: signOutError } = await auth!.auth.signOut(); if (signOutError) throw signOutError; clearDraft(); })}><span className="account-dot" /> Sign out</button> : ready && <><button onClick={() => openAuth("sign-in")}>Sign in</button><button className="primary compact" onClick={() => openAuth("sign-up")}>Get started</button></>}</div></header>
+          <span className="eyebrow">RIBORN STUDIO</span><h1>{showReview ? "Moderation" : initialView === "history" ? "Creation history" : initialView === "pricing" ? "Pricing" : "Character swap"}</h1></div><div className="actions">{loading && <Skeleton width="7rem" height="2.25rem" className="skeleton-pill" />}{dashboard && <div className="balance" title="Available generation credits"><Icon name="credit" size={16} /><strong>{dashboard.credits}</strong><span>credits</span></div>}{token && dashboard?.payments && initialView !== "pricing" && <Link className="button-link" href="/pricing">Buy credits</Link>}{token ? <button className="account-button" disabled={Boolean(busy)} onClick={() => void perform("Signing out...", async () => { const { error: signOutError } = await auth!.auth.signOut(); if (signOutError) throw signOutError; clearDraft(); })}><span className="account-dot" /> Sign out</button> : ready && <><button onClick={() => openAuth("sign-in")}>Sign in</button><button className="primary compact" onClick={() => openAuth("sign-up")}>Get started</button></>}</div></header>
       <main className="workspace" id="workspace">
         {!authMode && (error || connectionError) && <div className="error notice connection-notice" role="alert"><span>{error || connectionError}</span>{connectionError && token && <button className="text-button" disabled={Boolean(busy)} onClick={() => void perform("Reconnecting...", async () => { await refresh(); setConnectionError(""); })}>Retry</button>}</div>}
         {message && <p className="notice success-notice" role="status">{message}</p>}
-        {showReview && dashboard?.admin && token ? <><AppealQueue token={token} /><ReviewConsole token={token} onToast={setToast} /></> : initialView === "pricing" ? <PricingSection authenticated={Boolean(token)} loading={loading} balance={dashboard?.credits || 0} packCredits={dashboard?.packCredits || null} busy={busy} onAuth={() => openAuth("sign-up")} onBuy={() => void perform("Opening checkout...", async () => { const result = await api<{ url: string }>(token!, "checkout", {}); window.location.assign(result.url); })} /> : initialView === "history" ? <HistoryPage loading={loading} dashboard={dashboard} token={token} busy={busy} onAuth={() => openAuth("sign-in")} onPerform={perform} onRefresh={refresh} onToast={setToast} /> : <>
+        {showReview && dashboard?.admin && token ? <><AppealQueue token={token} /><ReviewConsole token={token} onToast={setToast} /></> : initialView === "pricing" ? <PricingSection authenticated={Boolean(token)} loading={loading} balance={dashboard?.credits || 0} payments={Boolean(dashboard?.payments)} accepted={Boolean(dashboard?.accepted)} busy={busy} onAuth={() => openAuth("sign-up")} onBuy={pack => void perform("Opening checkout...", async () => { const result = await api<{ url: string }>(token!, "checkout", { pack }); window.location.assign(result.url); })} /> : initialView === "history" ? <HistoryPage loading={loading} dashboard={dashboard} token={token} busy={busy} onAuth={() => openAuth("sign-in")} onPerform={perform} onRefresh={refresh} onToast={setToast} /> : <>
           {dashboard && !dashboard.accepted ? <TermsGate token={token!} busy={busy} refresh={refresh} perform={perform} /> : <><div className="studio-hero"><span className="hero-pill"><i aria-hidden="true" />Character swap</span><h2 className="hero-title">Who will star <span>in this scene?</span></h2></div><section className="creation-layout" aria-label="Video creation workspace">
             <div className="creation-column"><div className="section-title"><div><span className="step">01</span><h2>Source motion</h2></div><p>Upload a source video with audio. Select its output length below the preview.</p></div>
               <form onSubmit={submit} aria-busy={Boolean(busy)}><div className="media-grid"><MediaPicker kind="video" file={video} disabled={Boolean(busy)} sourceDuration={sourceDurationSeconds || undefined} part={{ start: startSeconds, duration: durationSeconds }} onPartChange={part => { setStartSeconds(part.start); setDurationSeconds(part.duration); }} onChange={(file, duration) => { setVideo(file); setDirection(""); setAcknowledgedPrompt(""); setSourceDurationSeconds(duration || null); setStartSeconds(0); if (duration) setDurationSeconds(Math.max(MIN_VIDEO_DURATION_SECONDS, Math.min(Math.floor(duration), MAX_OUTPUT_DURATION_SECONDS))); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /><MediaPicker kind="image" file={image} disabled={Boolean(busy)} onChange={file => { setImage(file); setConsent(false); setUploaded(null); if (activeJob && ["completed", "failed"].includes(activeJob.status)) setActiveJobId(""); }} /></div>
@@ -255,17 +266,12 @@ export function Studio({ initialView = "studio" }: { initialView?: StudioView })
   </div>;
 }
 
-function PricingSection({ loading, authenticated, balance, packCredits, busy, onAuth, onBuy }: { loading: boolean; authenticated: boolean; balance: number; packCredits: number | null; busy: string; onAuth: () => void; onBuy: () => void }) {
+function PricingSection({ loading, authenticated, accepted, balance, payments, busy, onAuth, onBuy }: { loading: boolean; authenticated: boolean; accepted: boolean; balance: number; payments: boolean; busy: string; onAuth: () => void; onBuy: (pack: PackId) => void }) {
   const [resolution, setResolution] = useState<VideoResolution>("768p");
   const [duration, setDuration] = useState(12);
   const [videos, setVideos] = useState(5);
   const perVideo = videoCreditCost(resolution, duration);
   const total = perVideo * videos;
-  const packs = [
-    { name: "Starter", price: 5, credits: 50, caption: "For casual creators" },
-    { name: "Creator", price: 15, credits: 100, caption: "For regular creators", popular: true },
-    { name: "Studio", price: 30, credits: 300, caption: "For frequent creators" },
-  ];
 
   return <section className="pricing-section" id="pricing" aria-labelledby="pricing-title">
     <div className="pricing-hero">
@@ -275,13 +281,12 @@ function PricingSection({ loading, authenticated, balance, packCredits, busy, on
       <div className="pricing-balance"><span>Available balance</span><strong><Icon name="credit" size={17} /> {loading ? <Skeleton width="4.5rem" height=".9rem" /> : `${balance} credits`}</strong></div>
     </div>
     <div className="pricing-grid">
-      {packs.map(pack => {
-        const available = Boolean(authenticated && packCredits === pack.credits);
+      {CREDIT_PACKS.map(pack => {
         return <article className={`pricing-card${pack.popular ? " featured" : ""}`} key={pack.name}>
           {pack.popular && <span className="pricing-badge">Most popular</span>}
           <span className="pricing-kicker">{pack.name}</span>
           <p className="pack-caption">{pack.caption}</p>
-          <div className="pack-price"><strong>${pack.price}</strong><span>one-time</span></div>
+          <div className="pack-price"><strong>${pack.cents / 100}</strong><span>one-time</span></div>
           <div className="pack-credits"><strong>{pack.credits}</strong><span>credits</span></div>
           <p className="pack-value">Use across all resolutions</p>
           <ul>
@@ -289,7 +294,9 @@ function PricingSection({ loading, authenticated, balance, packCredits, busy, on
             <li><Icon name="check" size={14} /> All resolutions included</li>
             <li><Icon name="check" size={14} /> Credits never expire</li>
           </ul>
-          <button className={pack.popular ? "primary" : ""} disabled={loading || Boolean(busy) || Boolean(authenticated && !available)} onClick={authenticated ? onBuy : onAuth}>{loading ? "Checking..." : busy || (!authenticated ? "Sign in to buy" : available ? "Buy credits" : "Not available yet")}</button>
+          {authenticated && !loading && payments && !accepted
+            ? <Link className="button-link" href="/studio">Accept the terms to buy</Link>
+            : <button className={pack.popular ? "primary" : ""} disabled={loading || Boolean(busy) || (authenticated && !payments)} onClick={() => authenticated ? onBuy(pack.id) : onAuth()}>{loading ? "Checking..." : busy || (!authenticated ? "Sign in to buy" : payments ? `Buy ${pack.credits} credits` : "Not available yet")}</button>}
         </article>;
       })}
     </div>

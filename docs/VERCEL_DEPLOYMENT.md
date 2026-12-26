@@ -19,7 +19,7 @@ Set the following in the Vercel project's **Production** environment. Give any p
 | `RUNPOD_ENDPOINT_ID` | RunPod Serverless queue endpoint ID |
 | `RUNPOD_API_KEY` | Server-only RunPod API key |
 
-Leave all Stripe variables unset for the manual-credit beta. To enable checkout, set `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PRICE_ID`, and `STRIPE_PACK_CREDITS` together. Configure the Stripe webhook at `/api/stripe-webhook` under the same public origin. See the [beta setup](BETA_SETUP.md#optional-stripe-checkout) for event names.
+Leave all Stripe variables unset for the manual-credit beta. To enable checkout, set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` together. Packs and prices live in `web/lib/credit-packs.ts`; no Stripe products are needed. Configure the Stripe webhook at `/api/stripe-webhook` under the same public origin. See the [beta setup](BETA_SETUP.md#optional-stripe-checkout) for event names.
 
 ## Before the first public deployment
 

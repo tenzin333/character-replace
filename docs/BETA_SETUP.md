@@ -236,8 +236,10 @@ endpoint's worker capacity.
 
 ## Optional Stripe Checkout
 
-Use Stripe test mode first. Configure the secret key, webhook signing secret,
-single one-time Price ID, and credits per pack in the web server environment.
+Use Stripe test mode first. Set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`
+in the web server environment. Packs and prices live in
+`web/lib/credit-packs.ts`; no Stripe products or Price IDs are needed. Choose
+payment methods in the Stripe dashboard.
 Register `POST /api/stripe-webhook` for `checkout.session.completed` and
 `checkout.session.async_payment_succeeded`. Confirm that replaying a signed
 event cannot grant a second pack. Refunds and disputes need an operator

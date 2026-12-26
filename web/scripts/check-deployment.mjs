@@ -4,7 +4,7 @@ if (process.env.VERCEL_ENV === "production" || process.argv.includes("--producti
     "NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY",
     "DATABASE_URL", "RUNPOD_ENDPOINT_ID", "RUNPOD_API_KEY", "APP_ORIGIN",
   ];
-  const stripe = ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_ID", "STRIPE_PACK_CREDITS"];
+  const stripe = ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"];
   const value = key => process.env[key]?.trim();
   if (stripe.some(value)) required.push(...stripe);
 
@@ -23,10 +23,6 @@ if (process.env.VERCEL_ENV === "production" || process.argv.includes("--producti
   }
   if (value("RUNPOD_ENDPOINT_ID") && !/^[A-Za-z0-9_-]{1,128}$/.test(value("RUNPOD_ENDPOINT_ID"))) {
     issues.push("RUNPOD_ENDPOINT_ID must be an endpoint ID.");
-  }
-  const packCredits = value("STRIPE_PACK_CREDITS");
-  if (packCredits && (!/^\d+$/.test(packCredits) || Number(packCredits) < 1 || Number(packCredits) > 10000)) {
-    issues.push("STRIPE_PACK_CREDITS must be an integer from 1 to 10000.");
   }
 
   if (issues.length) {
