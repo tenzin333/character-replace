@@ -40,6 +40,18 @@ nothing. Without a sighting, a new track starting where they vanished, within
 2 s, continues them. Where the track still shows no one at a sighting (heavy
 blur), SAM starts again from that sighting's box over just that gap, up to 8
 times. This replaces the people analysis for picked jobs.
+
+With one picked person, the node also compares colours where the track is empty
+for over half a second (`find_again.py`): after a cut or a long time hidden. A
+strong, clear match continues them. Someone who only could be them (a teammate in
+the same kit, or the same person in other light) is a question: the job ends with
+`target_lost` before any render, its credits return, and the Studio offers to add
+a box at that moment. The user can also say the person is not there, which renders
+without asking. Someone who resembles nobody known is taken as off screen. The
+thresholds come from one football clip; the log lines `Found again by their look:`
+and `Unsure who the picked person is at (s):` show what happened. The worker asks
+only when the web app sends `ask_when_unsure`, so either can be deployed first.
+
 If the tracking fails, or the track is not inside the browser's box at 60% of the
 moments the browser saw the person, the worker falls back to the people analysis.
 The log line `Picked tracking checks:` shows that agreement. Set

@@ -117,6 +117,7 @@ mock.module(new URL("server.ts", libUrl).href, {
 const { download, playback, prepareUpload, reviewJob, submitJob } = await import("../lib/jobs.ts");
 const { runpodWebhook, syncAccountRenders } = await import("../lib/runpod-jobs.ts");
 const { renderOutcome } = await import("../lib/runpod.ts");
+const { lostPersonSeconds } = await import("../lib/job-limits.ts");
 const { reviewAppeal, submitAppeal } = await import("../lib/moderation.ts");
 const { containsNsfwPromptTerms } = await import("../lib/nsfw-prompt.ts");
 
@@ -460,6 +461,33 @@ test("an unconfirmed target is a failed render eligible for a refund", () => {
     status: "failed",
     error: "We could not confirm who to replace. Try a more specific description or a shorter clip. Your credits were returned.",
   });
+});
+
+test("a lost person is a refunded job that says when to add a box", () => {
+  const outcome = ask_seconds => renderOutcome({ status: "COMPLETED", output: { failure_code: "target_lost", ask_seconds } }, "expected");
+  const { status, error } = outcome([18.88, 21]);
+  assert.equal(status, "failed");
+  assert.match(error, /at 18\.9 s, 21\.0 s\. .*credits were returned/);
+  assert.deepEqual(lostPersonSeconds(error), [18.9, 21]);
+  for (const broken of [undefined, [], ["x"], [-1], [999]]) assert.match(outcome(broken).error, /could not confirm/);
+  assert.deepEqual(lostPersonSeconds("Broke at 3.0 s"), []);
+  assert.deepEqual(lostPersonSeconds(null), []);
+});
+
+test("the worker may ask about one picked person until the owner says to go on", async t => {
+  startTest(t);
+  const inputs = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    inputs.push(JSON.parse(options.body).input);
+    return Response.json({ id: "render-ask" });
+  });
+  const one = [[1, 0.1, 0.1, 0.2, 0.6]], other = [[1, 0.6, 0.1, 0.2, 0.6]];
+  const cases = [[[one], true, true], [[one], false, undefined], [[one, other], true, undefined], [undefined, true, undefined]];
+  for (const [targets, askWhenUnsure, expected] of cases) {
+    jobs.clear(); credits = 4;
+    assert.equal((await submitJob(submitRequest(publicId, { targets, askWhenUnsure }))).status, 202);
+    assert.equal(inputs.at(-1).ask_when_unsure, expected);
+  }
 });
 
 test("a held review can fund a new upload and is closed before the only Runpod submission", async t => {

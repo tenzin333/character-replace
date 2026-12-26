@@ -17,7 +17,7 @@ from .render import (
 )
 from .memory import MemoryLog
 from .wan import description_target, render_wan
-from .picked_track import PickedTrackingFailed, picked_track_strategy, track_picked_people
+from .picked_track import PickedTrackingFailed, moments_to_ask, picked_track_strategy, track_picked_people
 from .segments import plan_segments, render_segments
 from .render_strategy import MultipleMatches, RenderStrategy, StrategySelectionFailed
 from .target_selection import comfy_temp_directory, h3_description_target, parse_targets, picked_render_strategy, tracks_shape
@@ -150,6 +150,13 @@ def handler(job):
                 log_analysis(analysis)
                 print("Picked tracking checks:", analysis.get("checks"), flush=True)
                 log_coverage(targets, analysis)
+                unsure = moments_to_ask(analysis, targets, duration_seconds)
+                if unsure:
+                    print("Unsure who the picked person is at (s):", unsure, flush=True)
+                # Only a web app that can show the question sends this, and it stops once the user says to go on.
+                if unsure and inputs.get("ask_when_unsure") is True:
+                    print("Render skipped:", public_id, "- asking for another box")
+                    return {"failure_code": "target_lost", "ask_seconds": unsure}
                 decision = picked_track_strategy(analysis)
                 if len(targets) == 1:
                     fresh_starts = analysis.get("fresh_starts", ())

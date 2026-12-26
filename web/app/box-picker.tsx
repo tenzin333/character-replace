@@ -15,8 +15,8 @@ type Props = {
   durationSeconds: number;
   disabled: boolean;
   onChange: (selection: PeopleSelection | null) => void;
-  /** Marks from an earlier job on this same video file, shown again once. */
-  restore?: { video: File; marks: Mark[] } | null;
+  /** Marks from an earlier job on this same video file, shown again once; ask: moments where that job lost the person. */
+  restore?: { video: File; marks: Mark[]; ask?: number[] } | null;
 };
 
 type Drag = { start: { x: number; y: number }; end: { x: number; y: number } };
@@ -35,6 +35,8 @@ export function BoxPicker({ video, startSeconds, durationSeconds, disabled, onCh
   // Seconds from the part's start.
   const [time, setTime] = useState(0);
   const [marks, setMarks] = useState<Mark[]>([]);
+  const [ask, setAsk] = useState<number[]>([]);
+  const [renderAnyway, setRenderAnyway] = useState(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   const pending = useRef<Props["restore"]>(null);
   useEffect(() => { pending.current = restore ?? null; }, [restore]);
@@ -49,14 +51,19 @@ export function BoxPicker({ video, startSeconds, durationSeconds, disabled, onCh
   // A new video or part invalidates every mark: their times and boxes belong to the old frames.
   useEffect(() => {
     const saved = pending.current;
+    let moments: number[] = [];
     if (saved && saved.video === video) {
       pending.current = null;
       setMarks(saved.marks.filter(mark => mark.t <= durationSeconds));
+      moments = (saved.ask ?? []).filter(moment => moment <= durationSeconds);
     } else {
       setMarks([]);
     }
-    setTime(0);
-    if (player.current) player.current.currentTime = startSeconds;
+    setAsk(moments);
+    setRenderAnyway(false);
+    const at = moments.length ? frameTime(moments[0], durationSeconds) : 0;
+    setTime(at);
+    if (player.current) player.current.currentTime = startSeconds + at;
   }, [video, startSeconds, durationSeconds]);
 
   useEffect(() => {
@@ -71,8 +78,8 @@ export function BoxPicker({ video, startSeconds, durationSeconds, disabled, onCh
   const key = JSON.stringify(marks);
   useEffect(() => {
     const targets = marksToTargets(marks, durationSeconds);
-    onChange(targets ? { targets, onlyPerson: false } : null);
-  }, [key, durationSeconds]); // eslint-disable-line react-hooks/exhaustive-deps
+    onChange(targets ? { targets, onlyPerson: false, renderAnyway } : null);
+  }, [key, durationSeconds, renderAnyway]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function seek(value: number) {
     const at = frameTime(value, durationSeconds);
@@ -102,8 +109,15 @@ export function BoxPicker({ video, startSeconds, durationSeconds, disabled, onCh
   const full = marks.length >= MAX_MARKS && !visible.length;
 
   return <div className="box-picker">
+    {ask.length > 0 && <div className="notice box-ask" role="status">
+      <p>We lost them here. If you can see them, drag a box around them. A box where they come back into view works best.</p>
+      <div className="box-list">{ask.map(moment => <button key={moment} type="button" className="text-button" disabled={disabled}
+        onClick={() => seek(moment)}>Go to {seconds(moment)}{marks.some(mark => Math.abs(mark.t - moment) < 1) ? " (marked)" : ""}</button>)}</div>
+      <label className="check"><input type="checkbox" checked={renderAnyway} disabled={disabled}
+        onChange={event => setRenderAnyway(event.currentTarget.checked)} /><span>They aren&apos;t there. Generate without asking again.</span></label>
+    </div>}
     <div className="box-stage">
-      <video ref={player} src={source} muted playsInline preload="auto" aria-label="Source video frame to mark"
+      <video ref={player} src={source || undefined} muted playsInline preload="auto" aria-label="Source video frame to mark"
         onLoadedMetadata={event => {
           const media = event.currentTarget;
           setSize({ width: media.videoWidth, height: media.videoHeight });

@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { MULTIPLE_MATCHES_ERROR, TARGET_UNCONFIRMED_ERROR, type VideoResolution } from "./job-limits";
+import { lostPersonError, MULTIPLE_MATCHES_ERROR, TARGET_UNCONFIRMED_ERROR, type VideoResolution } from "./job-limits";
 import type { TargetHint } from "./people-groups";
 
 const idPattern = /^[A-Za-z0-9_-]{1,128}$/;
@@ -22,6 +22,8 @@ export type RenderInput = {
   targets?: TargetHint[][];
   // The browser saw no one but the single picked person; the worker may skip its people analysis.
   only_person?: true;
+  // Return target_lost instead of rendering when the tracking is unsure where the picked person is.
+  ask_when_unsure?: true;
 };
 const MAX_CANDIDATES = 60;
 // Rows from the earlier choose-after-analysis flow still list their candidates for cleanup.
@@ -109,6 +111,9 @@ export function renderOutcome(payload: unknown, expectedPath: string): RenderOut
   if (payload === null || typeof payload !== "object" || !("status" in payload)) return null;
   if (payload.status === "COMPLETED") {
     const output = "output" in payload ? payload.output : null;
+    if (output && typeof output === "object" && "failure_code" in output && output.failure_code === "target_lost") {
+      return { status: "failed", error: lostPersonError("ask_seconds" in output ? output.ask_seconds : null) ?? TARGET_UNCONFIRMED_ERROR };
+    }
     if (output && typeof output === "object" && "failure_code" in output
         && output.failure_code === "target_unconfirmed") {
       const multiple = "reason" in output && output.reason === "multiple_matches";

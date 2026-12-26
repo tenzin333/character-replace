@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
 import {
-  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_CHARACTER_LOOK_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, MULTIPLE_MATCHES_ERROR,
+  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_CHARACTER_LOOK_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, LOST_PERSON_ERROR, lostPersonSeconds, MULTIPLE_MATCHES_ERROR,
   MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
@@ -58,10 +58,10 @@ export async function dashboard(request: Request) {
            AND (queued.created_at, queued.id) < (character_jobs.created_at, character_jobs.id)
        ) END AS queue_position,
        (status = 'failed' AND error IS NOT DISTINCT FROM $2::text) AS submission_rejected,
-       CASE WHEN status = 'failed' AND error IN ($3, $4, $5) THEN error END AS target_error,
+       CASE WHEN status = 'failed' AND (error IN ($3, $4, $5) OR starts_with(error, $7::text)) THEN error END AS target_error,
        moderation_reason, appealed_at, appeal_decision
      FROM character_jobs WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT 40`,
-    [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR, MULTIPLE_MATCHES_ERROR, DEFAULT_PICKED_ROLE],
+    [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR, MULTIPLE_MATCHES_ERROR, DEFAULT_PICKED_ROLE, LOST_PERSON_ERROR],
   );
   const credits = settled
     ? (await database().query("SELECT credits FROM beta_accounts WHERE id = $1", [user.id])).rows[0].credits
@@ -210,6 +210,8 @@ export async function submitJob(request: Request) {
     ...(look ? { look } : {}),
     ...(targets ? { targets } : {}),
     ...(onlyPerson ? { only_person: true } : {}),
+    // Stop before rendering where the tracking is unsure, unless the owner already said to go on.
+    ...(targets?.length === 1 && data.askWhenUnsure === true ? { ask_when_unsure: true } : {}),
   });
   return json({ id, status }, 202);
 }
@@ -220,7 +222,7 @@ export async function reuseJob(request: Request) {
   const { id } = await body(request);
   const { rows: [row] } = await database().query(
     `SELECT COALESCE(to_jsonb(character_jobs)->>'role', '') AS role, video_path, image_path, media_deleted_at,
-       COALESCE(to_jsonb(character_jobs)->>'character_look', '') AS look,
+       COALESCE(to_jsonb(character_jobs)->>'character_look', '') AS look, error,
        to_jsonb(character_jobs)->'target_hints' AS target_hints,
        COALESCE(to_jsonb(character_jobs)->>'resolution', '480p') AS resolution,
        COALESCE((to_jsonb(character_jobs)->>'duration_seconds')::int, 6) AS duration_seconds,
@@ -242,6 +244,7 @@ export async function reuseJob(request: Request) {
   const name = (path: string) => path.split("/").pop() || path;
   return json({
     role, look: row.look || "", resolution: row.resolution, durationSeconds: row.duration_seconds, startSeconds: row.start_seconds, targets,
+    askSeconds: lostPersonSeconds(row.error),
     media: media && { ...media, videoName: name(row.video_path), imageName: name(row.image_path) },
   });
 }

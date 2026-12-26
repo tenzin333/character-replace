@@ -26,6 +26,11 @@ MAX_SUMMARY_BYTES = 1024 * 1024
 MIN_AGREEMENT = 0.6
 
 
+# The web app takes this many boxes (MAX_MARKS in web/lib/box-marks.ts); with all of them drawn, asking for
+# one more would be a dead end.
+MAX_BOXES = 8
+
+
 class PickedTrackingFailed(Exception):
     """Our own tracking could not run or finish; the job falls back to OpenJutsu's Find people."""
 
@@ -113,6 +118,15 @@ def run_comfy_workflow(workflow, output_node, temp_dir, *, free=True, interval=2
                     client.post("/free", json={"unload_models": True, "free_memory": True})
     except (httpx.HTTPError, ValueError) as exc:
         raise PickedTrackingFailed(f"ComfyUI could not be reached: {exc}") from None
+
+
+def moments_to_ask(analysis, targets, duration_seconds):
+    """Seconds into the part where the tracking lost the one picked person and someone there could be them."""
+    seconds = analysis.get("ask_seconds")
+    if len(targets) != 1 or len(targets[0]) >= MAX_BOXES or not isinstance(seconds, list):
+        return []
+    return [round(float(moment), 2) for moment in seconds
+            if type(moment) in (int, float) and 0 <= moment <= duration_seconds][:3]
 
 
 def picked_track_strategy(analysis):

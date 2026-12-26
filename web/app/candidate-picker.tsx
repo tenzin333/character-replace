@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { matchTargets, onlyPersonSeen, targetHints, type TargetHint } from "../lib/people-groups";
+import { PeopleSkeleton } from "./skeleton";
 import { scanPeople, type ScanResult } from "./people-scan";
 
 type Props = {
@@ -16,8 +17,11 @@ type Props = {
   restore?: { video: File; targets: TargetHint[][] } | null;
 };
 
-/** onlyPerson: the one chosen person is the only person seen at all in the rendered part. */
-export type PeopleSelection = { targets: TargetHint[][]; onlyPerson: boolean };
+/**
+ * onlyPerson: the one chosen person is the only person seen at all in the rendered part.
+ * renderAnyway: the user said to go on where the tracking is unsure, instead of being asked again.
+ */
+export type PeopleSelection = { targets: TargetHint[][]; onlyPerson: boolean; renderAnyway?: boolean };
 
 type Scan =
   | { state: "idle" }
@@ -81,6 +85,7 @@ export function PeoplePicker({ video, startSeconds, durationSeconds, disabled, o
     return <div className="people-status" role="status">
       <span>Finding people on this device… {Math.round((scan.state === "scanning" ? scan.progress : 0) * 100)}%</span>
       <div className="progress-track determinate"><span style={{ width: `${Math.round((scan.state === "scanning" ? scan.progress : 0) * 100)}%` }} /></div>
+      <PeopleSkeleton />
     </div>;
   }
   if (scan.state === "failed") {

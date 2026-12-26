@@ -338,6 +338,21 @@ class RunpodWorkerTests(unittest.TestCase):
                 self.assertEqual(submit.call_args.args[2]["strategy"]["labels"], ({"track": 4, "start": 0, "end": 70, "role": 1},))
                 self.assertEqual(result["strategy_reason"], "user-confirmed target tracks")
 
+    def test_an_unsure_tracking_asks_for_another_box_before_rendering(self):
+        unsure = {**self.SAM_TRACKED, "ask_seconds": [4.5]}
+        with TemporaryDirectory() as temp:
+            result, submit, _ = self.run_sam_picked(temp, lambda *args: unsure, extra={"ask_when_unsure": True})
+        self.assertEqual(result, {"failure_code": "target_lost", "ask_seconds": [4.5]})
+        submit.assert_not_called()
+        self.analyze.assert_not_called()
+
+    def test_an_unsure_tracking_is_rendered_when_the_user_or_an_older_web_app_does_not_want_a_question(self):
+        unsure = {**self.SAM_TRACKED, "ask_seconds": [4.5]}
+        with TemporaryDirectory() as temp:
+            result, submit, _ = self.run_sam_picked(temp, lambda *args: unsure)
+        submit.assert_called_once()
+        self.assertEqual(result["strategy_reason"], "picked people tracked by SAM 3.1")
+
     def test_sam_tracking_can_be_switched_off(self):
         with TemporaryDirectory() as temp:
             _, _, track = self.run_sam_picked(temp, lambda *args: self.SAM_TRACKED, {"PICKED_TRACKING": "off"})

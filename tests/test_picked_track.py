@@ -8,7 +8,7 @@ from unittest.mock import patch
 import httpx
 
 from worker.picked_track import (
-    PickedTrackingFailed, picked_track_strategy, picked_track_workflow, track_picked_people,
+    PickedTrackingFailed, moments_to_ask, picked_track_strategy, picked_track_workflow, track_picked_people,
 )
 from worker.render_strategy import StrategySelectionFailed
 
@@ -127,6 +127,13 @@ class PickedTrackTest(unittest.TestCase):
         for check, runs, message in cases:
             with self.subTest(check=check, runs=runs), self.assertRaisesRegex(StrategySelectionFailed, message):
                 picked_track_strategy(analysis((check,), (runs,)))
+
+    def test_asks_only_about_one_person_with_room_for_another_box(self):
+        unsure = {**analysis(), "ask_seconds": [18.875, 21, "x", True, -1, 99]}
+        self.assertEqual(moments_to_ask(unsure, TARGETS, 23), [18.88, 21.0])
+        self.assertEqual(moments_to_ask(analysis(), TARGETS, 23), [])
+        self.assertEqual(moments_to_ask(unsure, TARGETS * 2, 23), [])
+        self.assertEqual(moments_to_ask(unsure, [TARGETS[0] * 4], 23), [])
 
     def test_a_person_off_screen_for_long_is_still_rendered_where_they_are(self):
         agree = {"hints": 4, "checked": 4, "inside": 4}

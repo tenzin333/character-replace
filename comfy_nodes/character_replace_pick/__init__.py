@@ -20,6 +20,7 @@ from comfy_extras.nodes_sam3 import SAM3_Detect, SAM3_VideoTrack
 
 from .composite import CharacterReplaceComposite
 from .wan import CharacterPoseInputs, CharacterPoseOutput
+from .find_again import find_again
 from .pick_logic import (FPS, bridge_gaps, check, fill_gap, fresh_starts, gap_around, hint_frame, join_directions, missed_hints, people, pick,
                          pixel_box, run_anchors, seed_hint, seed_order, slice_masks)
 
@@ -66,14 +67,11 @@ DETECT_INTERVAL = 1
 MAX_RESEEDS = 8
 
 
-def picked_person(track_data, anchors, visibility):
-    """The picked person's packed masks [frames, height, width / 8], or None when SAM 3 found no one."""
-    packed = track_data["packed_masks"]
-    return None if packed is None else pick(packed.cpu().numpy(), anchors, visibility)
+def track_from(model, conditioning, frames, hints, hint, low, high, visibility=None, everyone=None):
+    """The picked person over frames [low, high), tracked both ways from the sighting `hint`; None if not found.
 
-
-def track_from(model, conditioning, frames, hints, hint, low, high, visibility=None):
-    """The picked person over frames [low, high), tracked both ways from the sighting `hint`; None if not found."""
+    everyone: a list that gets SAM's tracks of all people, for find_again.
+    """
     count, height, width, _ = frames.shape
     start = hint_frame(hint, count)
     mask = SAM3_Detect.execute(model, frames[start:start + 1], bboxes=pixel_box(hint, height, width)).args[0]
@@ -95,8 +93,15 @@ def track_from(model, conditioning, frames, hints, hint, low, high, visibility=N
         window = None
         if visibility is not None:
             window = visibility[low:start + 1][::-1] if index == 0 else visibility[start:high]
-        runs.append(picked_person(result, anchors, window))
+        packed = result["packed_masks"]
         del result
+        if packed is None:
+            runs.append(None)
+            continue
+        packed = packed.cpu().numpy()
+        runs.append(pick(packed, anchors, window))
+        if everyone is not None:
+            everyone.append((low, packed[::-1]) if index == 0 else (start, packed))
     return join_directions(*runs)
 
 
@@ -124,12 +129,14 @@ class CharacterReplacePickedTrack:
         targets = json.loads(targets)
         frames = scaled(source_frames, SAM_SIZE)
         count, height, width, _ = frames.shape
-        tracks, checks = [], []
+        tracks, checks, questions = [], [], []
         visibility = np.zeros(count, dtype=np.int8) if len(targets) == 1 else None
         for hints in targets:
             track = None
+            # With several picks, one person's match could be another's; those are only followed.
+            everyone = [] if len(targets) == 1 else None
             for seed in seed_order(hints):
-                track = track_from(model, conditioning, frames, hints, seed, 0, count, visibility)
+                track = track_from(model, conditioning, frames, hints, seed, 0, count, visibility, everyone)
                 if track is not None:
                     break
                 print("SAM 3 found no one inside the picked box at %.1f s; trying another sighting" % seed[0])
@@ -150,6 +157,12 @@ class CharacterReplacePickedTrack:
                 if piece is not None:
                     track = fill_gap(track, piece, low)
             track = bridge_gaps(track)
+            if everyone:
+                before = int(track.reshape(count, -1).any(axis=1).sum())
+                track, questions = find_again(track, everyone, lambda frame: frames[int(frame)].cpu().numpy(), hints)
+                track = bridge_gaps(track)
+                print("Found again by their look: %d more frames; unsure at frames %s"
+                      % (int(track.reshape(count, -1).any(axis=1).sum()) - before, questions))
             tracks.append(track)
             checks.append(check(track, hints))
         packed = np.stack(tracks, axis=1)
@@ -162,6 +175,7 @@ class CharacterReplacePickedTrack:
         summary = "%s_%05d_.json" % (name, counter)
         with open(os.path.join(folder, summary), "w") as stream:
             json.dump({"frames": count, "tracks": file, "people": people(tracks), "checks": checks,
+                       "ask_seconds": [round(frame / FPS, 2) for frame in questions],
                        "fresh_starts": fresh_starts(visibility) if visibility is not None else []}, stream)
         return {"ui": {"files": [{"filename": summary, "subfolder": subfolder, "type": "temp"}]}}
 
