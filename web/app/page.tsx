@@ -1,7 +1,8 @@
 import type { Metadata } from "next";
-import Image from "next/image";
 import Link from "next/link";
+import { HeroCompare } from "./hero-compare";
 import { Icon } from "./icons";
+import { Showcase } from "./showcase";
 import { StudioReturn } from "./studio-return";
 import "./landing.css";
 
@@ -33,7 +34,9 @@ export default function Page() {
     <header className="landing-nav landing-wrap">
       <Wordmark />
       <nav aria-label="Main navigation">
+        <a href="#showcase">Examples</a>
         <a href="#workflow">How it works</a>
+        <Link href="/explore">Explore</Link>
         <Link href="/pricing">Pricing</Link>
       </nav>
       <StudioLink className="landing-button-outline">Open Studio</StudioLink>
@@ -51,16 +54,7 @@ export default function Page() {
           </div>
         </div>
 
-        <figure className="landing-demo">
-          <div className="landing-demo-image">
-            <Image src="/landing/dancer-chrome.webp" width={1536} height={1024} unoptimized
-              fetchPriority="high" loading="eager"
-              alt="A dancer and a chrome character hold the same pose on a violet-lit stage." />
-            <span className="landing-demo-marker" aria-hidden="true"><Icon name="compare" size={23} /></span>
-            <div className="landing-demo-labels" aria-hidden="true"><span>Source performance</span><span>Recast character</span></div>
-          </div>
-          <figcaption><Icon name="video" size={15} /> Illustrative comparison</figcaption>
-        </figure>
+        <HeroCompare />
       </section>
 
       <div className="landing-facts">
@@ -70,6 +64,8 @@ export default function Page() {
           <span><Icon name="shield" size={19} /> Private uploads</span>
         </div>
       </div>
+
+      <Showcase />
 
       <section className="landing-workflow landing-wrap" id="workflow" aria-labelledby="workflow-title">
         <p className="landing-kicker"><span /> How it works</p>

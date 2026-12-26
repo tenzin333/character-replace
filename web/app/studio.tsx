@@ -26,7 +26,7 @@ const auth = url && key ? createClient(url, key) : null;
 const bucket = process.env.NEXT_PUBLIC_SUPABASE_MEDIA_BUCKET || "character-media";
 const statusLabels: Record<string, string> = { input_review: "Review paused", pending: "Queued", submitting: "Adding to queue", in_progress: "Generating", output_review: "Review paused", completed: "Ready", failed: "Failed" };
 
-type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; start_seconds: number; role: string; people_count: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null };
+type Job = { id: string; status: string; resolution: VideoResolution; duration_seconds: number; credit_cost: number; start_seconds: number; role: string; people_count: number; created_at: string; started_at: string | null; completed_at: string | null; queue_position: number | null; revoked_at: string | null; media_deleted_at: string | null; submission_rejected: boolean; target_error?: string | null; moderation_reason?: "nsfw" | "scan_unavailable" | null; appealed_at?: string | null; appeal_decision?: "approved" | "denied" | null; is_public: boolean };
 type Dashboard = { credits: number; accepted: boolean; admin: boolean; packCredits: number | null; jobs: Job[] };
 type Upload = { path: string; token: string };
 /** A past job's inputs, from the reuse endpoint. */
@@ -411,7 +411,7 @@ function HistoryPage({ loading, dashboard, token, busy, onAuth, onPerform, onRef
   });
 
   return <section className="history-page">
-    <div className="history-intro"><p>Manage generated videos, downloads, and private source files.</p><span>{dashboard.jobs.length} {dashboard.jobs.length === 1 ? "creation" : "creations"}</span></div>
+    <div className="history-intro"><p>Manage generated videos, downloads, and who can see each video. Source files always stay private.</p><span>{dashboard.jobs.length} {dashboard.jobs.length === 1 ? "creation" : "creations"}</span></div>
     {!dashboard.jobs.length ? <div className="history-empty panel"><Icon name="video" size={26} /><h2>No creations yet</h2><p>Your generated videos will appear here.</p><Link className="button-link primary" href="/">Create a video</Link></div> : <>
       <div className="history-toolbar">
         <label className="history-select"><input type="checkbox" checked={selectable.length > 0 && selectable.every(job => selected.has(job.id))} onChange={event => setSelected(event.target.checked ? new Set(selectable.map(job => job.id)) : new Set())} /><span>Select all</span></label>
@@ -426,8 +426,8 @@ function HistoryPage({ loading, dashboard, token, busy, onAuth, onPerform, onRef
         return <article key={job.id} className={`history-item${selected.has(job.id) ? " selected-history-item" : ""}${playing === job.id ? " is-playing" : ""}`}>
           <input className="history-checkbox" type="checkbox" aria-label={`Select ${job.resolution} creation from ${new Date(job.created_at).toLocaleString()}`} checked={selected.has(job.id)} disabled={!canSelect || Boolean(busy)} onChange={() => toggle(job.id)} />
           {job.status === "completed" && !job.revoked_at && !job.media_deleted_at ? <HistoryPreview token={token} jobId={job.id} open={playing === job.id} onOpen={() => setPlaying(job.id)} /> : <div className="history-preview"><div className={`thumb-placeholder ${job.status}`}><Icon name={job.status === "failed" ? "warning" : "sparkle"} size={20} /><span>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span></div></div>}
-          <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span><h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} · {job.duration_seconds} s{job.start_seconds ? ` from ${Math.floor(job.start_seconds / 60)}:${String(job.start_seconds % 60).padStart(2, "0")}` : ""}</p>{(job.role || job.people_count > 0) && <p className="history-description" title={job.role}>{job.people_count > 0 && <span>{job.people_count} {job.people_count === 1 ? "person" : "people"} picked{job.role ? " · " : ""}</span>}{job.role}</p>}{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
-          <div className="history-actions">{!job.media_deleted_at && <Link className="button-link reuse-link" href={`/studio?reuse=${job.id}`} title="Load this video, image and settings into the form"><Icon name="redo" size={15} /> Use again</Link>}{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
+          <div className="history-details"><div><span className={`status-pill ${job.status}`}>{job.media_deleted_at ? "Files deleted" : job.revoked_at ? "Access removed" : statusLabels[job.status] || job.status}</span>{job.is_public && !job.revoked_at && !job.media_deleted_at && <span className="status-pill completed">Public</span>}<h2>{job.resolution} character swap</h2><p>{new Date(job.created_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })} · {job.duration_seconds} s{job.start_seconds ? ` from ${Math.floor(job.start_seconds / 60)}:${String(job.start_seconds % 60).padStart(2, "0")}` : ""}</p>{(job.role || job.people_count > 0) && <p className="history-description" title={job.role}>{job.people_count > 0 && <span>{job.people_count} {job.people_count === 1 ? "person" : "people"} picked{job.role ? " · " : ""}</span>}{job.role}</p>}{job.status === "completed" && generationDuration(job) && <small>Generated in {generationDuration(job)}</small>}{job.status === "pending" && job.queue_position && <small>Queue position {job.queue_position}</small>}{job.status === "in_progress" && job.started_at && <small>Generating · started {new Date(job.started_at).toLocaleTimeString()}</small>}</div><button className="text-button reference-button" title={job.id} onClick={() => void onPerform("Copying reference...", async () => { await navigator.clipboard.writeText(job.id); onToast({ text: "Reference copied.", tone: "success" }); })}><Icon name="copy" size={14} /> {job.id.slice(0, 8)}</button></div>
+          <div className="history-actions">{!job.media_deleted_at && <Link className="button-link reuse-link" href={`/studio?reuse=${job.id}`} title="Load this video, image and settings into the form"><Icon name="redo" size={15} /> Use again</Link>}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <VisibilityAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} onToast={onToast} />}{job.moderation_reason && <AppealAction job={job} token={token} busy={busy} onRefresh={onRefresh} onPerform={onPerform} />}{job.status === "completed" && !job.revoked_at && !job.media_deleted_at && <button disabled={Boolean(busy)} onClick={() => downloadJobs([job])}><Icon name="download" size={15} /> Download</button>}{canDeleteVideo(job) && <button className="danger-button" disabled={Boolean(busy)} onClick={() => requestDelete([job])}>Delete files</button>}</div>
         </article>;
       })}</div>
     </>}
@@ -555,6 +555,39 @@ function AppealAction({ job, token, busy, onRefresh, onPerform }: {
       <button className="primary" disabled={Boolean(busy)}>Submit appeal</button>
     </form>
   </details>;
+}
+
+/** Private by default; the owner confirms before anyone else can watch. */
+function VisibilityAction({ job, token, busy, onRefresh, onPerform, onToast }: {
+  job: Job;
+  token: string;
+  busy: string;
+  onRefresh: () => Promise<void>;
+  onPerform: (label: string, task: () => Promise<void>) => Promise<void>;
+  onToast: (toast: Toast) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  if (job.moderation_reason && job.appeal_decision !== "approved") return <small>Flagged by the visual scan, so it stays private.</small>;
+  const change = (isPublic: boolean) => void onPerform(isPublic ? "Making public..." : "Making private...", async () => {
+    await api(token, "visibility", { id: job.id, public: isPublic, ...(isPublic ? { confirm: true } : {}) });
+    await onRefresh();
+    onToast({ text: isPublic ? "Public now. Anyone can watch it on Explore." : "Private again. Open links stop working within 5 minutes.", tone: "success" });
+  });
+  if (job.is_public) return <>
+    <button type="button" disabled={Boolean(busy)} onClick={() => void onPerform("Copying link...", async () => { await navigator.clipboard.writeText(`${window.location.origin}/explore?v=${job.id}`); onToast({ text: "Link copied.", tone: "success" }); })}><Icon name="copy" size={15} /> Copy link</button>
+    <button type="button" disabled={Boolean(busy)} onClick={() => change(false)}>Make private</button>
+  </>;
+  return <>
+    <button type="button" disabled={Boolean(busy)} onClick={() => dialog.current?.showModal()}>Make public</button>
+    <dialog ref={dialog} className="signin panel" aria-labelledby={`publish-${job.id}`}>
+      <h2 id={`publish-${job.id}`}>Make this video public?</h2>
+      <p>Anyone can watch it on the Explore page or with its link, even without an account. Your source video, picture and description stay private.</p>
+      <form method="dialog" onSubmit={() => change(true)}>
+        <label className="check consent"><input type="checkbox" required /><span>I have the rights to share this video, and every identifiable person in it is an adult who agreed to it being public.</span></label>
+        <div className="actions"><button type="button" onClick={() => dialog.current?.close()}>Cancel</button><button className="primary">Make public</button></div>
+      </form>
+    </dialog>
+  </>;
 }
 
 type PendingAppeal = { id: string; moderation_reason: Job["moderation_reason"]; appeal_text: string };

@@ -143,6 +143,14 @@ worker uses FFmpeg and NudeNet to screen sampled frames locally. Appeals
 appear in the customer's History and the admin Moderation view. Set up an
 admin account before testing the workflow.
 
+For public videos, apply migration `016_public_videos.sql` before deploying
+the web app. Videos stay private until their owner makes one public from
+History; it then plays on `/explore` without an account. Videos the scan
+flagged cannot be published unless a moderator approved the appeal. To take a
+public video down, revoke it from its abuse report in Moderation. The terms
+version changed with this feature, so everyone accepts the terms once more.
+Add rate limits for `/api/explore` and `/api/watch` at the hosting edge.
+
 1. Apply the outstanding migrations in `db/migrations/` in numeric order.
    The web app needs server-side database credentials with access to these tables.
 2. Create a **private** Supabase Storage bucket called `character-media` with

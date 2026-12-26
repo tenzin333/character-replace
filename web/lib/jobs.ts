@@ -59,7 +59,8 @@ export async function dashboard(request: Request) {
        ) END AS queue_position,
        (status = 'failed' AND error IS NOT DISTINCT FROM $2::text) AS submission_rejected,
        CASE WHEN status = 'failed' AND (error IN ($3, $4, $5) OR starts_with(error, $7::text)) THEN error END AS target_error,
-       moderation_reason, appealed_at, appeal_decision
+       moderation_reason, appealed_at, appeal_decision,
+       to_jsonb(character_jobs)->>'published_at' IS NOT NULL AS is_public
      FROM character_jobs WHERE owner_id = $1 ORDER BY created_at DESC, id DESC LIMIT 40`,
     [user.id, RUNPOD_REJECTION_ERROR, TARGET_UNCONFIRMED_ERROR, SELECTION_EXPIRED_ERROR, MULTIPLE_MATCHES_ERROR, DEFAULT_PICKED_ROLE, LOST_PERSON_ERROR],
   );
