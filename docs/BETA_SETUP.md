@@ -51,6 +51,20 @@ footage, so with a picture of an animal or a cartoon H3 drew an ordinary person
 wherever the replaced person was tangled with someone. The build fails if the
 pinned node's prompt code ever changes, rather than ship it unpatched.
 
+The build also stops H3 adding clothes and accessories the picture does not
+show. The picture describer lists only what is clearly visible
+(DESCRIBE_VISIBLE), and the swap prompt limits the person to that. Do not list
+items in that rule ("no hats"): H3 tends to draw whatever its prompt names.
+
+Users can also describe the new character in the Studio. That text goes to H3
+next to the picture's description and wins where the two disagree; Wan ignores
+it. Apply migration `015_character_look.sql`, deploy a freshly built worker,
+then the web app: without the migration the web app cannot start any job.
+
+The worker saves `thumb.jpg` next to each `result.mp4`, and the web app shows it
+as the video's poster. Renders without one fall back to drawing a frame in the
+browser. If the storage bucket limits file types, it must allow `image/jpeg`.
+
 H3 fails a clip with no one to replace in it. For absences of at least 4 s,
 the worker renders the occupied stretches separately and splices them into
 the original video with ffmpeg.

@@ -22,6 +22,7 @@ let jobs;
 let queries;
 let credits;
 let heldReview;
+let readFile;
 const adminId = "44444444-4444-4444-8444-444444444444";
 const settledRender = sql => sql.includes("moderation_reason = $7");
 
@@ -104,7 +105,7 @@ mock.module(new URL("server.ts", libUrl).href, {
     json: (data, status = 200) => Response.json(data, { status }),
     POLICY_VERSION: version,
     reference: value => value,
-    signedRead: () => { throw new Error("Unexpected signed read"); },
+    signedRead: path => readFile(path),
     storage: () => ({
       info: async () => ({ data: { size: 4 } }),
       createSignedUploadUrl: async path => ({ data: { path, token: "test-upload" } }),
@@ -124,6 +125,7 @@ function startTest(t) {
   queries = [];
   credits = 4;
   heldReview = false;
+  readFile = () => { throw new Error("Unexpected signed read"); };
   for (const [name, value] of Object.entries(credentials)) {
     const previous = process.env[name];
     process.env[name] = value;
@@ -350,6 +352,16 @@ test("only the owner may appeal once and only an admin can release the video", a
   await assert.rejects(approve(adminId), { status: 409 });
 });
 
+test("playback returns the saved thumbnail, or none for older renders", async t => {
+  startTest(t);
+  jobs.set(publicId, { public_id: publicId, owner_id: ownerId, status: "completed", result_path: `${prefix}/result.mp4` });
+  const play = async () => (await playback(new Request("https://studio.example/api/playback", { method: "POST", body: JSON.stringify({ id: publicId }) }))).json();
+  readFile = async path => `signed:${path}`;
+  assert.deepEqual(await play(), { url: `signed:${prefix}/result.mp4`, poster: `signed:${prefix}/thumb.jpg` });
+  readFile = async path => { if (path.endsWith("thumb.jpg")) throw new ApiError(404, "missing"); return `signed:${path}`; };
+  assert.deepEqual(await play(), { url: `signed:${prefix}/result.mp4`, poster: null });
+});
+
 test("a generated video needs an explicit clearance to become downloadable", () => {
   for (const [moderation, reason] of [["nsfw", "nsfw"], ["scan_unavailable", "scan_unavailable"], [undefined, "scan_unavailable"]]) {
     assert.deepEqual(renderOutcome({ status: "COMPLETED", output: { result_path: "expected", moderation } }, "expected"),
@@ -387,6 +399,24 @@ test("a nudity warning needs its own acknowledgment before dispatch", async t =>
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal((await submitJob(submitRequest(publicId, { role, acknowledgeNsfwPrompt: true }))).status, 202);
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("the new character's look is checked, stored and sent to the renderer", async t => {
+  startTest(t);
+  const inputs = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    inputs.push(JSON.parse(options.body).input);
+    return Response.json({ id: "render-look" });
+  });
+  await assert.rejects(submitJob(submitRequest(publicId, { look: "a fucking hat" })), { status: 400, message: /profanity/ });
+  await assert.rejects(submitJob(submitRequest(publicId, { look: "naked" })), { status: 400, message: /nudity/ });
+  await assert.rejects(submitJob(submitRequest(publicId, { look: "x".repeat(301) })), { status: 400, message: /300/ });
+  assert.equal(credits, 4);
+  assert.equal((await submitJob(submitRequest(publicId, { look: " red jacket " }))).status, 202);
+  assert.equal(inputs[0].look, "red jacket");
+  const insert = queries.find(q => q.sql.includes("INSERT INTO character_jobs"));
+  assert.match(insert.sql, /character_look\)/);
+  assert.equal(insert.values[12], "red jacket");
 });
 
 test("prompt exemption follows the authenticated admin role", async t => {

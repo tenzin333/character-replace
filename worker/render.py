@@ -242,6 +242,8 @@ def submit_render(client, root, job):
         "seed": str(job["seed"]),
         "role": job["role"].partition(" - ")[0] if mode == "simple" else job["role"],
     }
+    if job.get("look"):
+        fields["look"] = job["look"]
     if mode == "montage":
         tracks = strategy.get("tracks")
         labels = strategy.get("labels")
@@ -317,6 +319,21 @@ def _save_output(client, root, job_id, provider_path, output, expected_duration)
             f"OpenJutsu returned a {actual_duration:.1f}s video for a {expected_duration}s request."
         )
     return destination.relative_to(root).as_posix()
+
+
+def save_thumbnail(media, key, video):
+    """Store a picture of the render: phones show a video as a black box until it plays. Never fails the job."""
+    picture = video.with_name("thumb.jpg")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(video),
+             # The most typical of the first two seconds' frames, so a fade from black is not picked.
+             "-vf", "thumbnail=48,scale=640:640:force_original_aspect_ratio=decrease", "-frames:v", "1", "-q:v", "4", str(picture)],
+            check=True, timeout=60, capture_output=True,
+        )
+        media.upload(key, picture, "image/jpeg")
+    except Exception as exc:
+        LOG.warning("No thumbnail was saved (%s)", type(exc).__name__)
 
 
 def _check_job(client, root, job_id, provider_id, media, result_key, expected_duration):

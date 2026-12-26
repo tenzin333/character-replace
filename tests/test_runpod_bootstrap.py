@@ -59,25 +59,53 @@ class RunpodBootstrapTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "prompt patch needs updating"):
                 bootstrap.patch_prompts(root)
 
+    def test_the_swap_prompt_adds_nothing_and_names_no_item(self):
+        added = "".join(r for _, _, r in bootstrap.PROMPT_PATCHES)
+        self.assertIn("wear and carry only what <Picture %d> shows, with nothing added", added)
+        # H3 tends to draw what its prompt names, even in a "no hats" rule.
+        for item in ("hat", "glasses", "jewellery", "bag", "shoes", "footwear"):
+            self.assertNotRegex(added, rf"\b{item}s?\b")
+
+    def test_picture_descriptions_keep_to_what_is_visible(self):
+        with TemporaryDirectory() as root:
+            for mode, pictures in bootstrap.DESCRIBED_PICTURES.items():
+                graph = {str(i): {"inputs": {"prompt": bootstrap.DESCRIBE_PICTURE}} for i in range(pictures)}
+                Path(root, f"{mode}.api.json").write_text(json.dumps(graph), encoding="utf-8")
+            for _ in range(2):  # a second run changes nothing
+                bootstrap.patch_picture_descriptions(root)
+                for mode, pictures in bootstrap.DESCRIBED_PICTURES.items():
+                    graph = json.loads(Path(root, f"{mode}.api.json").read_text(encoding="utf-8"))
+                    self.assertEqual([node["inputs"]["prompt"] for node in graph.values()],
+                                     [bootstrap.DESCRIBE_VISIBLE] * pictures)
+            Path(root, "simple.api.json").write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "picture description patch needs updating"):
+                bootstrap.patch_picture_descriptions(root)
+
     def test_openjutsu_margin_patches_apply_once_and_refuse_changed_upstream_code(self):
+        self.check_openjutsu_patches(bootstrap.OPENJUTSU_MARGIN_PATCHES, bootstrap.patch_openjutsu_margins, "mask margin")
+
+    def test_openjutsu_look_patches_apply_once_and_refuse_changed_upstream_code(self):
+        self.check_openjutsu_patches(bootstrap.OPENJUTSU_LOOK_PATCHES, bootstrap.patch_openjutsu_look, "character look")
+
+    def check_openjutsu_patches(self, patches_to_apply, apply, name):
         files = {}
-        for relative, original, replacement in bootstrap.OPENJUTSU_MARGIN_PATCHES:
+        for relative, original, replacement in patches_to_apply:
             files.setdefault(relative, []).append((original, replacement))
         with TemporaryDirectory() as root:
             for relative, patches in files.items():
                 path = Path(root, relative)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("before\n" + "middle\n".join(o for o, _ in patches) + "after\n", encoding="utf-8")
-            bootstrap.patch_openjutsu_margins(root)
+            apply(root)
             patched = {relative: Path(root, relative).read_text(encoding="utf-8") for relative in files}
-            bootstrap.patch_openjutsu_margins(root)
+            apply(root)
             for relative, patches in files.items():
                 self.assertEqual(patched[relative], "before\n" + "middle\n".join(r for _, r in patches) + "after\n")
                 self.assertEqual(Path(root, relative).read_text(encoding="utf-8"), patched[relative])
-            relative = bootstrap.OPENJUTSU_MARGIN_PATCHES[0][0]
+            relative = patches_to_apply[0][0]
             Path(root, relative).write_text("rewritten upstream\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "mask margin patch needs updating"):
-                bootstrap.patch_openjutsu_margins(root)
+            with self.assertRaisesRegex(RuntimeError, f"{name} patch needs updating"):
+                apply(root)
 
     def test_upgrades_a_tracker_patched_by_an_earlier_build(self):
         relative, _, replacement = bootstrap.MEMORY_PATCHES[0]

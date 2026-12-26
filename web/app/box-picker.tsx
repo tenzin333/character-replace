@@ -5,6 +5,7 @@ import {
   addMark, dragBox, frameTime, MAX_MARKS, marksAt, marksToTargets, screenBox, type Mark,
 } from "../lib/box-marks";
 import type { Box } from "../lib/people-groups";
+import { showFirstFrame } from "../lib/first-frame";
 import type { PeopleSelection } from "./candidate-picker";
 
 type Props = {
@@ -106,7 +107,7 @@ export function BoxPicker({ video, startSeconds, durationSeconds, disabled, onCh
         onLoadedMetadata={event => {
           const media = event.currentTarget;
           setSize({ width: media.videoWidth, height: media.videoHeight });
-          media.currentTime = startSeconds + time;
+          showFirstFrame(media, startSeconds + time);
         }}
         onTimeUpdate={event => {
           const at = event.currentTarget.currentTime - startSeconds;

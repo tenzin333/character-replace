@@ -13,7 +13,7 @@ from .moderation import screen_video
 from .openjutsu_client import OpenJutsuClient
 from .render import (
     MAX_OUTPUT_DURATION_SECONDS, MAX_VIDEO_BYTES, MAX_VIDEO_DURATION_SECONDS, VIDEO_EXTENSIONS, JobFailed, fit_source_video,
-    input_file, stage_inputs, submit_people_analysis, submit_render, wait_for_people_analysis, wait_for_result,
+    input_file, save_thumbnail, stage_inputs, submit_people_analysis, submit_render, wait_for_people_analysis, wait_for_result,
 )
 from .memory import MemoryLog
 from .wan import description_target, render_wan
@@ -86,6 +86,11 @@ def handler(job):
         raise JobFailed("Provide a seed between 0 and 4294967295.")
     if not isinstance(role, str) or len(role) > 1000:
         raise JobFailed("Character direction must be text of up to 1000 characters.")
+    look = inputs.get("look", "")
+    if not isinstance(look, str) or len(look) > 300:
+        raise JobFailed("The new character's look must be text of up to 300 characters.")
+    # H3's prompt marks its people, media and slots with these brackets.
+    look = " ".join(re.sub(r"[<>{}\[\]]", " ", look).split())
     if resolution not in {"480p", "576p", "736p", "768p", "1080p"}:
         raise JobFailed("Choose a supported output resolution.")
     if type(duration_seconds) is not int or not 3 <= duration_seconds <= MAX_OUTPUT_DURATION_SECONDS:
@@ -125,6 +130,7 @@ def handler(job):
             "image_path": image_path,
             "seed": seed,
             "role": role,
+            "look": look,
             "resolution": resolution,
             "duration_seconds": duration_seconds,
         }
@@ -179,6 +185,8 @@ def handler(job):
         pieces = None
         if renderer == "h3" and decision.mode == "montage" and os.environ.get("COMFYUI_URL") and os.environ.get("SPLIT_RENDERS") != "off":
             pieces = plan_segments(decision.labels, duration_seconds, fresh_starts)
+        if renderer == "wan" and look:
+            print("Wan does not use the new character's look; only H3 does.")
         if renderer == "wan":
             result = render_wan(root, render_inputs, decision, comfy_temp_directory())
         elif pieces:
@@ -196,6 +204,7 @@ def handler(job):
         verdict = screen_video(root / result)
         result_key = f"{prefix}/result.mp4"
         media.upload_video(result_key, root / result, overwrite=False)
+        save_thumbnail(media, f"{prefix}/thumb.jpg", root / result)
         print("Render moderation:", public_id, verdict)
     return {
         "result_path": result_key,

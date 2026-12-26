@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from "node:crypto";
 import {
-  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, MULTIPLE_MATCHES_ERROR,
+  LEGACY_REVIEW_STATUSES, MAX_CHARACTER_DIRECTION_LENGTH, MAX_CHARACTER_LOOK_LENGTH, MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, MULTIPLE_MATCHES_ERROR,
   MIN_VIDEO_DURATION_SECONDS, SELECTION_EXPIRED_ERROR, TARGET_UNCONFIRMED_ERROR, VIDEO_RESOLUTIONS, videoCreditCost, type VideoResolution,
 } from "./job-limits";
 import { dispatchRender, runpodConfig, RUNPOD_REJECTION_ERROR, syncAccountRenders } from "./runpod-jobs";
@@ -135,9 +135,11 @@ export async function submitJob(request: Request) {
   const picked = data.targets !== undefined && data.targets !== null;
   const role = (typeof data.role === "string" ? data.role.trim() : "") || (picked ? DEFAULT_PICKED_ROLE : "");
   if (!role) throw new ApiError(400, "Describe who should be replaced.");
+  const look = typeof data.look === "string" ? data.look.trim() : "";
   if (!user.is_admin) {
-    if (containsNsfwPromptTerms(role) && data.acknowledgeNsfwPrompt !== true) throw new ApiError(400, NSFW_PROMPT_WARNING);
-    if (containsProfanity(role) && data.acknowledgeProfanity !== true) throw new ApiError(400, PROFANITY_WARNING);
+    const prompt = `${role}\n${look}`;
+    if (containsNsfwPromptTerms(prompt) && data.acknowledgeNsfwPrompt !== true) throw new ApiError(400, NSFW_PROMPT_WARNING);
+    if (containsProfanity(prompt) && data.acknowledgeProfanity !== true) throw new ApiError(400, PROFANITY_WARNING);
   }
   const resolution = VIDEO_RESOLUTIONS.includes(data.resolution as VideoResolution)
     ? data.resolution as VideoResolution
@@ -161,6 +163,9 @@ export async function submitJob(request: Request) {
   const creditCost = videoCreditCost(resolution, durationSeconds);
   if (role.length > MAX_CHARACTER_DIRECTION_LENGTH) {
     throw new ApiError(400, `Keep the description to ${MAX_CHARACTER_DIRECTION_LENGTH} characters.`);
+  }
+  if (look.length > MAX_CHARACTER_LOOK_LENGTH) {
+    throw new ApiError(400, `Keep the new character's look to ${MAX_CHARACTER_LOOK_LENGTH} characters.`);
   }
   const { rows: [intent] } = await database().query(
     "SELECT video_path, image_path FROM upload_intents WHERE id = $1 AND owner_id = $2",
@@ -189,10 +194,10 @@ export async function submitJob(request: Request) {
     }
     const renderSeed = randomInt(2 ** 32);
     const { rows: [job] } = await db.query(
-      `INSERT INTO character_jobs (status, video_path, image_path, role, resolution, duration_seconds, start_seconds, credit_cost, seed, owner_id, public_id, consent_at, provider_id, target_hints)
-       VALUES ('submitting',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now(),$11,$12::jsonb) RETURNING id`,
+      `INSERT INTO character_jobs (status, video_path, image_path, role, resolution, duration_seconds, start_seconds, credit_cost, seed, owner_id, public_id, consent_at, provider_id, target_hints, character_look)
+       VALUES ('submitting',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now(),$11,$12::jsonb,$13) RETURNING id`,
       [intent.video_path, intent.image_path, role, resolution, durationSeconds, startSeconds, creditCost, renderSeed, user.id, id, providerRef(runpod.endpointId),
-        targets ? JSON.stringify(targets) : null],
+        targets ? JSON.stringify(targets) : null, look],
     );
     await db.query("UPDATE beta_accounts SET credits = credits - $2 WHERE id = $1", [user.id, creditCost]);
     await db.query("INSERT INTO credit_events (reference, owner_id, delta, kind) VALUES ($1,$2,$3,'reserve')",
@@ -202,6 +207,7 @@ export async function submitJob(request: Request) {
   if (seed === null) return json({ id }, 202);
   const status = await dispatchRender(runpod, id, {
     video_path: intent.video_path, image_path: intent.image_path, role, resolution, duration_seconds: durationSeconds, start_seconds: startSeconds, seed,
+    ...(look ? { look } : {}),
     ...(targets ? { targets } : {}),
     ...(onlyPerson ? { only_person: true } : {}),
   });
@@ -214,6 +220,7 @@ export async function reuseJob(request: Request) {
   const { id } = await body(request);
   const { rows: [row] } = await database().query(
     `SELECT COALESCE(to_jsonb(character_jobs)->>'role', '') AS role, video_path, image_path, media_deleted_at,
+       COALESCE(to_jsonb(character_jobs)->>'character_look', '') AS look,
        to_jsonb(character_jobs)->'target_hints' AS target_hints,
        COALESCE(to_jsonb(character_jobs)->>'resolution', '480p') AS resolution,
        COALESCE((to_jsonb(character_jobs)->>'duration_seconds')::int, 6) AS duration_seconds,
@@ -234,7 +241,7 @@ export async function reuseJob(request: Request) {
   }
   const name = (path: string) => path.split("/").pop() || path;
   return json({
-    role, resolution: row.resolution, durationSeconds: row.duration_seconds, startSeconds: row.start_seconds, targets,
+    role, look: row.look || "", resolution: row.resolution, durationSeconds: row.duration_seconds, startSeconds: row.start_seconds, targets,
     media: media && { ...media, videoName: name(row.video_path), imageName: name(row.image_path) },
   });
 }
@@ -266,7 +273,12 @@ export async function playback(request: Request) {
     [reference(id), user.id],
   );
   if (!row) throw new ApiError(404, "Result not available.");
-  return json({ url: await signedRead(row.result_path, false, 300) });
+  const [url, poster] = await Promise.all([
+    signedRead(row.result_path, false, 300),
+    // Renders from before thumbnails were saved have none.
+    signedRead(row.result_path.replace(/result\.mp4$/, "thumb.jpg"), false, 300).catch(() => null),
+  ]);
+  return json({ url, poster });
 }
 
 export async function deleteMedia(request: Request) {
@@ -288,11 +300,11 @@ export async function deleteMedia(request: Request) {
     const thumbnails = (parseCandidates(row.candidates) || [])
       .map(candidate => `${folder}/candidates/${candidate.appearance_id}.jpg`);
     const { error } = await storage().remove([
-      row.video_path, row.image_path, `${folder}/result.mp4`,
+      row.video_path, row.image_path, `${folder}/result.mp4`, `${folder}/thumb.jpg`,
       `${folder}/analysis.json`, `${folder}/tracks.npz`, ...thumbnails,
     ]);
     if (error) throw new ApiError(503, "Downloads were disabled. Retry to finish deleting the files.");
-    await database().query("UPDATE character_jobs SET media_deleted_at = now(), role = '', appeal_text = NULL WHERE public_id = $1 AND owner_id = $2",
+    await database().query("UPDATE character_jobs SET media_deleted_at = now(), role = '', character_look = '', appeal_text = NULL WHERE public_id = $1 AND owner_id = $2",
       [jobId, user.id]);
   }
   return json({ ok: true });

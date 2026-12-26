@@ -131,15 +131,21 @@ MEMORY_PATCHES = (
 # someone (a tackle, a hug) it falls back on that text and draws an ordinary man, or takes on the look of the person
 # holding them. The wording now fits any picture and holds the look through those moments; for a real person it says
 # the same as before.
+# H3 also dressed people in clothes and accessories their picture does not show, so the prompt limits them to what it
+# shows. That rule names no garment or accessory: H3 tends to draw whatever its prompt names, even after "no".
 PROMPT_PATCHES = (
     (
         Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
         "        lines.append(\"<Subject %d> is the person from <Picture %d>. %sThey replace %s in <Video 1>, in every shot where that person appears. \"\n"
         "                     \"Their face, hair, body and clothing all come from <Picture %d>.\" % (i, pic, desc + \" \" if desc else \"\", role, pic))\n",
         "        # character-replace prompt patch: any picture, not only a real person; the description says what it is.\n"
+        "        desc, _, look = (part.strip() for part in desc.partition(\"[[look]]\"))\n"
         "        lines.append(\"<Subject %d> is the one shown in <Picture %d>. %sThey replace %s in <Video 1>, \"\n"
-        "                     \"in every shot where that person appears. Their face, body, shape, surface and clothing all come from <Picture %d>, in its own style.\"\n"
-        "                     % (i, pic, desc + \" \" if desc else \"\", role, pic))\n",
+        "                     \"in every shot where that person appears. Their face, body, shape, surface and clothing all come from <Picture %d>, in its own style. \"\n"
+        "                     % (i, pic, desc + \" \" if desc else \"\", role, pic))\n"
+        "        # What the user asked for wins over the picture; without it, only what the picture shows.\n"
+        "        lines[-1] += (\"Requested look for <Subject %d>, which takes priority over <Picture %d>: %s Apart from that, \" % (i, pic, look) if look else \"\")\n"
+        "        lines[-1] += (\"they\" if look else \"They\") + \" wear and carry only what <Picture %d> shows, with nothing added.\" % pic\n",
     ),
     (
         Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
@@ -163,15 +169,35 @@ PROMPT_PATCHES = (
         Path("custom_nodes/comfyui-h3-oneclick-swap/__init__.py"),
         "    for i, role, _, _ in swap:\n"
         "        lines.append(\"<Subject %d> performs every action of %s: the same gestures, steps, gaze, expressions and mouth shapes at the same moments.\" % (i, role))\n",
-        "    for i, role, _, pic in swap:\n"
+        "    for i, role, desc, pic in swap:\n"
         "        lines.append(\"<Subject %d> follows %s frame by frame in <Video 1>. Match their facing direction, head turns, hand contacts, \"\n"
         "                     \"gestures, footsteps, pauses, gaze, expressions and mouth shapes at the same moments. Keep back views facing away \"\n"
         "                     \"and profile views in profile. Use the picture for appearance only.\" % (i, role))\n"
         "        # character-replace prompt patch: hold the look where the person is hard to see.\n"
         "        lines.append(\"<Subject %d> keeps the look of <Picture %d> in every frame, also while partly hidden, lying down, tangled with \"\n"
-        "                     \"or held by someone else, and never takes on the look of anyone else in <Video 1>.\" % (i, pic))\n",
+        "                     \"or held by someone else, and never takes on the look of anyone else in <Video 1>.\" % (i, pic))\n"
+        "        # character-replace prompt patch: nothing the picture does not show, whatever the grey figure's outline suggests.\n"
+        "        lines.append(\"The outline of the grey figure shows pose only, not what <Subject %d> wears or carries. Any part of them that \"\n"
+        "                     \"<Picture %d> does not show stays plain and simple, in keeping with what it does show.\" % (i, pic))\n"
+        "        look = desc.partition(\"[[look]]\")[2].strip()\n"
+        "        if look:\n"
+        "            lines.append(\"<Subject %d> has the requested look in every frame: %s\" % (i, look))\n",
     ),
 )
+
+# What Qwen3-VL is asked to say about each picture; its answer goes into H3's prompt. Upstream asks for the "complete
+# outfit including footwear", so for a picture cut off at the waist it made up the rest and H3 drew it.
+DESCRIBE_PICTURE = (
+    "Describe the person in this picture for a casting sheet, in one sentence of about 40 words: apparent age and gender, "
+    "hair, facial hair, skin tone, build, and their complete outfit including footwear. No preamble, no background."
+)
+DESCRIBE_VISIBLE = (
+    "Describe the person in this picture for a casting sheet, in one sentence of at most 40 words: apparent age and gender, "
+    "hair, facial hair, skin tone, build, and only the clothing and accessories clearly visible in the picture. "
+    "Leave out anything hidden, cut off or uncertain, without saying that it is missing. No preamble, no background."
+)
+# Pictures described in each swap workflow.
+DESCRIBED_PICTURES = {"simple": 1, "advanced": 4, "advanced_maxq": 2, "montage": 4}
 
 OPENJUTSU_MARGIN_PATCHES = (
     (
@@ -193,6 +219,63 @@ OPENJUTSU_MARGIN_PATCHES = (
         Path("components/openjutsu.tsx"),
         '        <span>Mask margin <small>{margin === checked ? `Showing ${checked}.` : `Showing ${checked}; check again to see ${margin}.`} Tight keeps more background, loose gives a bigger character more room.</small></span>\n',
         '        <span>Mask margin <small>{margin === checked ? `Showing ${checked}.` : `Showing ${checked}; check again to see ${margin}.`} Minimal keeps the mask closest to the tracked person; loose gives a bigger character more room.</small></span>\n',
+    ),
+)
+
+# The user's own words for the new character. OpenJutsu appends them, after a marker, to what Qwen3-VL says about the
+# picture; the prompt patches above split them off again. They reach the plan's run name too, so H3 never reuses
+# clips made for another look.
+LOOK_FIELD = 'look: String(form.get("look") ?? "").replace(/[\\s<>{}[\\]]+/g, " ").trim().slice(0, 300), '
+OPENJUTSU_LOOK_PATCHES = (
+    (
+        Path("lib/simple.ts"),
+        "  clipSeconds: number;\n};\n\ntype MaskNodes",
+        "  clipSeconds: number;\n  look?: string; // the new character's look, on top of the picture\n};\n\ntype MaskNodes",
+    ),
+    (
+        Path("lib/simple.ts"),
+        "export function pruneSimple(",
+        "export function addLook(graph: ApiGraph, plan: string, look = \"\") {\n"
+        "  if (!look) return;\n"
+        "  const inputs = graph[plan].inputs;\n"
+        "  graph.character_look = {\n"
+        "    class_type: \"StringConcatenate\",\n"
+        "    inputs: { string_a: inputs.picture_1_text, string_b: `[[look]] ${look}`, delimiter: \" \" },\n"
+        "    _meta: { title: \"Requested look\" },\n"
+        "  };\n"
+        "  inputs.picture_1_text = [\"character_look\", 0];\n"
+        "}\n\n"
+        "export function pruneSimple(",
+    ),
+    (
+        Path("lib/simple.ts"),
+        "  plan.roles = settings.role.replace(/\\s+/g, \" \").trim();\n",
+        "  plan.roles = settings.role.replace(/\\s+/g, \" \").trim();\n  addLook(graph, NODES.plan, settings.look);\n",
+    ),
+    (
+        Path("lib/advanced.ts"),
+        "import { MARGINS, dropNoLipSync,",
+        "import { MARGINS, addLook, dropNoLipSync,",
+    ),
+    (
+        Path("lib/advanced.ts"),
+        "  clipSeconds: number;\n};\n\nconst HAT",
+        "  clipSeconds: number;\n  look?: string; // the first picture's requested look\n};\n\nconst HAT",
+    ),
+    (
+        Path("lib/advanced.ts"),
+        "role || ordinal(i, pictures)).join(\"\\n\") : \"\";\n",
+        "role || ordinal(i, pictures)).join(\"\\n\") : \"\";\n  addLook(graph, nodeByTitle(graph, PLAN), settings.look);\n",
+    ),
+    (
+        Path("app/api/jobs/route.ts"),
+        "const settings: SimpleSettings = { role",
+        "const settings: SimpleSettings = { " + LOOK_FIELD + "role",
+    ),
+    (
+        Path("app/api/jobs/route.ts"),
+        "settings: { roles, noLipSync",
+        "settings: { " + LOOK_FIELD + "roles, noLipSync",
     ),
 )
 
@@ -405,16 +488,38 @@ def patch_prompts(comfy=None):
 
 def patch_openjutsu_margins(app=None):
     """Add the smaller mask margin to the pinned OpenJutsu checkout."""
+    patch_openjutsu(app, OPENJUTSU_MARGIN_PATCHES, "mask margin")
+
+
+def patch_openjutsu_look(app=None):
+    """Let a render carry the user's own words for the new character."""
+    patch_openjutsu(app, OPENJUTSU_LOOK_PATCHES, "character look")
+
+
+def patch_openjutsu(app, patches, name):
     app = Path(app or APP)
-    for relative, original, replacement in OPENJUTSU_MARGIN_PATCHES:
+    for relative, original, replacement in patches:
         path = app / relative
         source = path.read_text(encoding="utf-8")
         if replacement in source:
             continue
         if source.count(original) != 1:
-            raise RuntimeError(f"{relative} changed upstream; the mask margin patch needs updating")
+            raise RuntimeError(f"{relative} changed upstream; the {name} patch needs updating")
         path.write_text(source.replace(original, replacement), encoding="utf-8")
-        log(f"patched {relative} for 8-pixel minimum mask margins")
+        log(f"applied the {name} patch to {relative}")
+
+
+def patch_picture_descriptions(workflows):
+    """Describe only what each picture shows; fail the build if the upstream wording changed."""
+    for mode, pictures in DESCRIBED_PICTURES.items():
+        path = Path(workflows) / f"{mode}.api.json"
+        source = path.read_text(encoding="utf-8")
+        if source.count(DESCRIBE_VISIBLE) == pictures:
+            continue
+        if source.count(DESCRIBE_PICTURE) != pictures:
+            raise RuntimeError(f"{path.name} changed upstream; the picture description patch needs updating")
+        path.write_text(source.replace(DESCRIBE_PICTURE, DESCRIBE_VISIBLE), encoding="utf-8")
+        log(f"patched {path.name} to describe only what the picture shows")
 
 
 def patch_swap_workflows(workflows):
@@ -454,6 +559,8 @@ def build_app():
         run(["git", "clone", "https://github.com/D3voz/openjutsu.git", str(APP)])
     run(["git", "checkout", "-q", "-f", OPENJUTSU_REV], cwd=APP)
     patch_openjutsu_margins(APP)
+    patch_openjutsu_look(APP)
+    patch_picture_descriptions(APP / "workflows")
     patch_swap_workflows(APP / "workflows")
 
     http_ts = APP / "lib" / "http.ts"

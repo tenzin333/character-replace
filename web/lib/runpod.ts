@@ -11,6 +11,8 @@ export type RenderInput = {
   video_path: string;
   image_path: string;
   role: string;
+  // What the new character should look like, on top of the picture.
+  look?: string;
   resolution: VideoResolution;
   duration_seconds: number;
   // Point A of the part to render; the targets' times count from it.

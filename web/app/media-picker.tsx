@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { MAX_OUTPUT_DURATION_SECONDS, MAX_SOURCE_DURATION_SECONDS, MIN_VIDEO_DURATION_SECONDS, movePart } from "../lib/job-limits";
+import { showFirstFrame } from "../lib/first-frame";
 import { Icon } from "./icons";
 
 const formats = {
@@ -111,7 +112,7 @@ export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, pa
     if (videoPreview.current) videoPreview.current.currentTime = Math.min(at, videoPreview.current.duration || at);
   }
 
-  return <div className="media-field" role="group" aria-labelledby={`${kind}-label`} aria-busy={validating}>
+  return <div className={`media-field${file ? " is-filled" : ""}`} role="group" aria-labelledby={`${kind}-label`} aria-busy={validating}>
     <div className="media-label"><h3 id={`${kind}-label`}>{props.label}</h3>{file && <span className="selected"><Icon name="check" size={14} /> Selected</span>}</div>
     <input className="sr-only" tabIndex={-1} aria-label={`Choose ${props.label.toLowerCase()}`} type="file" accept={props.accept}
       ref={input} disabled={disabled || validating} onChange={event => {
@@ -125,7 +126,8 @@ export function MediaPicker({ kind, file, onChange, disabled, sourceDuration, pa
       {file ? <>
         <div className="media-preview">
           {preview && !previewFailed && (kind === "video"
-            ? <video ref={videoPreview} src={preview} controls playsInline preload="metadata" aria-label="Source video preview" onError={() => setPreviewFailed(true)} />
+            ? <video ref={videoPreview} src={preview} controls playsInline preload="metadata" aria-label="Source video preview"
+              onLoadedMetadata={event => showFirstFrame(event.currentTarget, part?.start)} onError={() => setPreviewFailed(true)} />
             : <img src={preview} alt="Selected reference preview" onError={() => setPreviewFailed(true)} />)}
           {previewFailed && <div className="preview-note"><Icon name={kind} size={24} /><span>Preview unavailable in this browser</span></div>}
         </div>

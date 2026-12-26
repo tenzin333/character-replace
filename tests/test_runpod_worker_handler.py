@@ -197,6 +197,16 @@ class RunpodWorkerTests(unittest.TestCase):
                     self.assertEqual(result["reason"], "multiple_matches")
                     submit.assert_not_called()
 
+    def test_the_new_characters_look_reaches_h3_without_prompt_markup(self):
+        with TemporaryDirectory() as temp:
+            for look, sent in ((" red\n jacket [[look]] <Subject 2> {SHOTS}", "red jacket look Subject 2 SHOTS"), (None, "")):
+                extra = {"only_person": True, **({"look": look} if look else {})}
+                _, submit = self.run_picked([self.LEFT], temp, None, extra, {"CHARACTER_RENDERER": "h3"})
+                self.assertEqual(submit.call_args.args[2]["look"], sent)
+            for bad in (5, "x" * 301):
+                with self.assertRaisesRegex(JobFailed, "look"):
+                    self.run_picked([self.LEFT], temp, None, {"only_person": True, "look": bad})
+
     def test_wan_description_conflict_stops_before_generation(self):
         with TemporaryDirectory() as temp, patch("worker.runpod_worker_handler.render_wan") as render:
             analysis = self.picked_analysis(temp)
